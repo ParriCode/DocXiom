@@ -4,6 +4,8 @@ DocXiom aims to keep an existing Markdown knowledge base in sync with one or mor
 
 ## Start with the relevant files
 
+Read the [architecture guide](docs/architecture.md) before changing module boundaries, Git inspection, scan transitions or agent context. Keep the guide and README diagram consistent when the workflow changes.
+
 Run `git status --short --branch` and preserve local work. Read the row relevant to the task and its tests first. Expand the search only when a dependency or failing check requires it. Skip generated files, private configuration and unrelated repositories.
 
 | Task | Start here | Current behavior |
@@ -12,9 +14,10 @@ Run `git status --short --branch` and preserve local work. Read the row relevant
 | CLI | [src/main.rs](src/main.rs) | `add <PATH>` registers a source, `set <PATH>` selects the knowledge repository, `list` shows configuration, and `help`, `-h`, `--help` or no arguments show help. |
 | Repository validation and persistence | [src/config.rs](src/config.rs) | `DocxiomConfig` resolves Git roots, checks duplicates, separates the knowledge repository and saves TOML. |
 | Configuration behavior | [tests/config.rs](tests/config.rs) | Integration tests cover initialization, invalid input, round trips, switching the knowledge repository and rollback after a failed save. |
-| Git change detection | [src/git.rs](src/git.rs) | Placeholder comments only. This module is not wired into the library or CLI. |
+| Git change detection | [src/git.rs](src/git.rs) | Draft functions only. The CLI still validates roots through configuration. |
+| Scan orchestration | [Architecture](docs/architecture.md) | Planned for `src/scan.rs`. Neither `scan` nor `run` is wired into the CLI. |
 
-The README and CLI help still use the earlier name **SynXiom**. Use **DocXiom** for new work. Check command dispatch and the manifest before documenting a command.
+Use **DocXiom** throughout the project. Check command dispatch and the manifest before documenting a command.
 
 ## Preserve these contracts
 
