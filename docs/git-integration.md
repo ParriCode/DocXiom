@@ -15,6 +15,57 @@ snapshots and leaves local edits untouched. The agent uses a separate worktree.
 Exclude `integrate` and agent-owned branches from scan inputs. The policy
 for selecting user branches for automatic integration is still open.
 
+## Planned integration flow
+
+The CLI traces one example cycle. The [write API](../src/git/write.rs)
+is available separately for callers that manage an isolated agent worktree.
+
+```mermaid
+flowchart TD
+    A[integrate] --> B[Validate configuration]
+    B --> C{Branches exist?}
+    C -->|No| D[create_branch]
+    C -->|Yes| E{Worktree exists?}
+    D --> E
+    E -->|No| F[create_worktree]
+    E -->|Yes| G[repository_status]
+    F --> G
+    G --> H{Clean?}
+    H -->|No| I[Stop and warn]
+    H -->|Yes| J[scan]
+    J --> K{Discrepancies?}
+    K -->|No| L[Complete]
+    K -->|Yes| M[Agent updates documentation]
+    M --> N[commit_changes]
+    N --> O[scan candidate]
+    O --> P{Resolved?}
+    P -->|No| Q[Needs review]
+    P -->|Yes| R[recheck_revisions]
+    R --> S{Still valid?}
+    S -->|No| Q
+    S -->|Yes| T[merge_into_integrate]
+    T --> U{Successful?}
+    U -->|Yes| L
+    U -->|No| Q
+```
+
+## Write contracts
+
+- Create branches from a pinned revision. Give each agent worktree a new
+  directory outside the user's checkout. DocXiom records its assigned branch
+  in the linked worktree's private Git directory.
+- Commit only explicitly selected relative files on the assigned `docs-update`
+  or `fix/*` branch. Use a dedicated checkout with a single writer. Git hooks
+  and commit signing are disabled for these calls. Run validation separately.
+- Pass the validated candidate ID and expected integration ID to
+  `merge_into_integrate`. It refuses to move a checked-out integration branch.
+  The fast-forward uses an atomic expected-old-ID check on `integrate`.
+  The caller must coordinate concurrent checkouts and source changes.
+- On divergence, Git's `merge-tree --write-tree` checks conflicts without
+  changing either checkout. A clean divergent merge still requires a new
+  candidate containing both histories and another scan (`NeedsValidation`).
+  Only `Merged` and `AlreadyIntegrated` count as success.
+
 ## Integration states
 
 ```mermaid
@@ -39,6 +90,12 @@ Stop on any failed stage. Only `PreparingUpdate` may invoke the agent. Pausing f
 `integrate` unchanged. Report Git errors instead of treating them as empty results.
 
 ## Why a scan skips integrated work
+
+The [Git library](../src/git/mod.rs) provides these queries independently of the
+CLI preview. Use `pending_commits(path, integrated, source)` for ancestry,
+`changed_files` and `committed_diff` for tree comparisons between pinned IDs,
+and `recheck_revisions` to compare live refs with those IDs before integration.
+A matching check does not lock the refs.
 
 For each eligible branch, list commits missing from `integrate`. For example,
 to inspect `master`, run `git log --oneline integrate..master`.

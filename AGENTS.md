@@ -10,11 +10,12 @@ Run `git status --short --branch` and preserve local work. Read the row relevant
 
 | Task | Start here | Current behavior |
 | --- | --- | --- |
-| Build and dependencies | [Cargo.toml](Cargo.toml), [src/lib.rs](src/lib.rs) | One Rust 2024 package, `DocXiom`. The library is `docxiom` and exports only `config`. |
+| Build and dependencies | [Cargo.toml](Cargo.toml), [src/lib.rs](src/lib.rs) | One Rust 2024 package, `DocXiom`. The library exports `config` and `git`. |
 | CLI | [src/main.rs](src/main.rs) | `add <PATH>` registers a source, `set <PATH>` selects the knowledge repository, `list` shows configuration, and `help`, `-h`, `--help` or no arguments show help. |
 | Repository validation and persistence | [src/config.rs](src/config.rs) | `DocxiomConfig` resolves Git roots, checks duplicates, separates the knowledge repository and saves TOML. |
 | Configuration behavior | [tests/config.rs](tests/config.rs) | Integration tests cover initialization, invalid input, round trips, switching the knowledge repository and rollback after a failed save. |
-| Git change detection | [src/git.rs](src/git.rs) | Warning-only Git helpers. The CLI still validates roots through configuration. |
+| Git inspection | [Git API](src/git/mod.rs), [tests/git.rs](tests/git.rs) | Worktree inspection, committed changes and revision checks. Configuration uses the shared root resolver. |
+| Git writes | [write.rs](src/git/write.rs), [tests/git_write.rs](tests/git_write.rs) | Local branches, agent worktrees, selected commits and guarded fast-forwards. Review the [write contracts](docs/git-integration.md#write-contracts). |
 | Scan orchestration | [Architecture](docs/architecture.md) | [src/scan.rs](src/scan.rs) contains warning-only CLI handlers for `scan`, `integrate` and `run`. See [tests/cli.rs](tests/cli.rs). |
 
 Use **DocXiom** throughout the project. Check command dispatch and the manifest before documenting a command.
