@@ -3,6 +3,9 @@ name = "DocXiom"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "docxiom"
+
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"

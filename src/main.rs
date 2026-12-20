@@ -1,7 +1,10 @@
 //! Console entry point: parse commands and delegate persistence to config.
+//!
+//! Diagnostics use tracing on stderr; help and lists use stdout. Failed
+//! operations exit with code 1 and unknown top-level commands with code 2.
+use docxiom::config;
 use std::{env, io};
 use tracing::{error, info, warn};
-pub mod config;
 
 fn main() {
     // Keep diagnostics on stderr so command results remain usable on stdout.
@@ -31,6 +34,7 @@ fn main() {
     }
 }
 
+/// Load shared state and print it while holding a read lock.
 fn list_repositories() {
     match config::DocxiomConfig::instance() {
         Ok(shared) => {
@@ -52,9 +56,14 @@ fn list_repositories() {
 
 /// Print registered roots, highlighting the knowledge repository.
 fn print_repositories(config: &config::DocxiomConfig) {
+    if let Some(path) = &config.git_knowledge_database {
+        println!("- [knowledge base]: {}", path.display());
+    }
     match config {
         config if config.git_repositories.is_empty() => {
-            println!("No repositories configured.");
+            if config.git_knowledge_database.is_none() {
+                println!("No repositories configured.");
+            }
         }
         config => {
             for repository in &config.git_repositories {
@@ -75,6 +84,10 @@ fn print_repositories(config: &config::DocxiomConfig) {
 }
 
 /// Hold the write lock throughout validation, mutation, and persistence.
+///
+/// # Errors
+///
+/// Returns invalid-argument, initialization, poisoned-lock, or operation errors.
 fn change_config() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.len() != 2 || !matches!(args[0].to_str(), Some("add") | Some("set")) {
@@ -99,6 +112,7 @@ fn change_config() -> io::Result<()> {
     Ok(())
 }
 
+/// Print supported commands without loading or creating configuration.
 fn print_help() {
     println!(
         "SynXiom\n\n\

@@ -7,6 +7,10 @@
 //! The configuration file is relative to the process working directory.
 //! Locking coordinates threads in this process; concurrent CLI writers are
 //! not supported yet.
+//!
+//! On disk, all entries use `[[repositories]]`; `knowledge_base = true`
+//! marks the knowledge repository. Loading separates that path from code
+//! repositories; [`DocxiomConfig::save`] reconstructs the marked entry.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,12 +23,18 @@ use std::{
 
 static CONFIG: OnceLock<Result<RwLock<DocxiomConfig>, io::Error>> = OnceLock::new();
 
-/// Registered repositories and the derived path of the knowledge repository.
+/// Code repositories and a separate knowledge repository path.
+///
+/// Prefer [`Self::load_config`] to direct Serde deserialization: loading also
+/// records the save destination and separates the knowledge repository.
+/// Public fields can be edited directly, but doing so bypasses the validation
+/// and rollback performed by [`Self::add_repository`] and [`Self::set_database`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DocxiomConfig {
+    /// Code sources in registration order, excluding the knowledge repository.
     #[serde(default, rename = "repositories")]
     pub git_repositories: Vec<Repository>,
-    /// Derived from the repository marked as the knowledge base.
+    /// Knowledge repository root, absent until one is selected.
     #[serde(skip)]
     pub git_knowledge_database: Option<PathBuf>,
     #[serde(skip)]
@@ -33,6 +43,9 @@ pub struct DocxiomConfig {
 
 impl DocxiomConfig {
     /// Return the process-wide configuration, loaded on first access.
+    ///
+    /// Callers acquire a read lock to inspect state or a write lock to change
+    /// and save it. Initialization failures are cached until process exit.
     ///
     /// # Errors
     ///
@@ -47,15 +60,31 @@ impl DocxiomConfig {
     ///
     /// Missing parent directories are created before initializing the file.
     /// Existing files are never truncated during loading.
+    /// Paths in the file are retained as written; loading does not invoke Git
+    /// or verify repository existence. Complete validation is a placeholder.
+    /// If multiple entries are marked as knowledge bases, the first is selected
+    /// and all marked entries are excluded from the code vector.
     ///
     /// # Errors
     ///
     /// Returns file access or TOML decoding errors.
-    fn load_config(path: impl AsRef<Path>) -> io::Result<Self> {
+    /// TOML errors include the file path and the parser's diagnostic.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use docxiom::config::DocxiomConfig;
+    ///
+    /// let config = DocxiomConfig::load_config(".docxiom/config.toml")?;
+    /// for repository in &config.git_repositories {
+    ///     println!("{}: {}", repository.name, repository.path.display());
+    /// }
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn load_config(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
-            //If the file doesn't exists, creates it
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if let Some(parent) = path
                     .parent()
@@ -83,6 +112,7 @@ impl DocxiomConfig {
         })?;
         config.config_path = path.to_owned();
         config.refresh_knowledge_database();
+        config.git_repositories.retain(|repo| !repo.knowledge_base);
         config.validate()?;
         Ok(config)
     }
@@ -96,13 +126,19 @@ impl DocxiomConfig {
     ///
     /// The repository root becomes its canonical path and directory name
     /// becomes its display name. Duplicate roots are rejected before mutation.
+    /// A working-tree subdirectory is accepted and resolved to its root.
+    /// The current knowledge repository also counts as already registered.
+    /// Git must be available on PATH. Remotes are not contacted or cloned.
     ///
     /// # Errors
     ///
     /// Returns Git, path, duplicate-registration, or persistence errors.
+    /// A failed save restores the previous in-memory configuration.
     pub fn add_repository(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let root = repository_root(path.as_ref())?;
-        if self.git_repositories.iter().any(|repo| repo.path == root) {
+        if self.git_knowledge_database.as_ref() == Some(&root)
+            || self.git_repositories.iter().any(|repo| repo.path == root)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "repository already registered",
@@ -124,15 +160,19 @@ impl DocxiomConfig {
 
     /// Select the single knowledge repository, registering it when necessary.
     ///
-    /// Existing knowledge markers are cleared before selecting the new root.
+    /// The selected root is removed from the code repository vector. The old
+    /// knowledge repository becomes a code repository when replaced.
     /// Returns false and emits a warning if the root is already selected,
     /// without writing the file. Returns true when configuration changes.
     /// Switching to a registered repository emits a warning after saving.
     /// Markdown content validation is deferred to a later implementation.
+    /// The path must belong to a local working tree and Git must be on PATH.
     ///
     /// # Errors
     ///
     /// Returns Git, path, or persistence errors.
+    /// A failed save restores both the previous repository vector and knowledge
+    /// path. Warnings describing a switch are emitted only after saving.
     pub fn set_database(&mut self, path: impl AsRef<Path>) -> io::Result<bool> {
         let root = repository_root(path.as_ref())?;
         if self.git_knowledge_database.as_ref() == Some(&root) {
@@ -145,26 +185,18 @@ impl DocxiomConfig {
         let previous = self.git_knowledge_database.clone();
         let registered = self.git_repositories.iter().any(|repo| repo.path == root);
         let selected = root.clone();
-        let name = root
-            .file_name()
-            .unwrap_or(root.as_os_str())
-            .to_string_lossy()
-            .into_owned();
         self.update_and_save(move |config| {
-            for repository in &mut config.git_repositories {
-                repository.knowledge_base = false;
-            }
-            if let Some(repository) = config
-                .git_repositories
-                .iter_mut()
-                .find(|repo| repo.path == root)
-            {
-                repository.knowledge_base = true;
-            } else {
+            config.git_repositories.retain(|repo| repo.path != root);
+            if let Some(old_root) = config.git_knowledge_database.replace(root) {
+                let name = old_root
+                    .file_name()
+                    .unwrap_or(old_root.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
                 config.git_repositories.push(Repository {
                     name,
-                    path: root,
-                    knowledge_base: true,
+                    path: old_root,
+                    knowledge_base: false,
                 });
             }
         })?;
@@ -184,7 +216,6 @@ impl DocxiomConfig {
     fn update_and_save(&mut self, update: impl FnOnce(&mut Self)) -> io::Result<()> {
         let previous = self.clone();
         update(self);
-        self.refresh_knowledge_database();
         if let Err(error) = self.save() {
             *self = previous;
             return Err(error);
@@ -192,6 +223,7 @@ impl DocxiomConfig {
         Ok(())
     }
 
+    /// Extract the first knowledge marker from the on-disk representation.
     fn refresh_knowledge_database(&mut self) {
         self.git_knowledge_database = self
             .git_repositories
@@ -204,13 +236,31 @@ impl DocxiomConfig {
     ///
     /// A temporary file in the same directory is flushed before renaming.
     /// Serialization preserves values, but does not preserve TOML comments.
+    /// The destination is the path supplied to [`Self::load_config`]. This
+    /// method does not validate public fields or restore caller-made edits.
+    /// The temporary name uses the `.toml.tmp` extension; an existing temporary
+    /// file causes an error rather than being overwritten. Directory metadata
+    /// is not synced, so power-loss durability is not guaranteed.
     ///
     /// # Errors
     ///
-    /// Returns serialization or filesystem errors. Before replacement fails,
-    /// the original configuration remains untouched.
-    fn save(&self) -> io::Result<()> {
-        let contents = toml::to_string_pretty(self).map_err(|error| {
+    /// Returns serialization, temporary-file creation, write, sync, or rename
+    /// errors. A failed replacement leaves the original file untouched.
+    pub fn save(&self) -> io::Result<()> {
+        let mut stored = self.clone();
+        if let Some(path) = &self.git_knowledge_database {
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            stored.git_repositories.push(Repository {
+                name,
+                path: path.clone(),
+                knowledge_base: true,
+            });
+        }
+        let contents = toml::to_string_pretty(&stored).map_err(|error| {
             io::Error::other(format!(
                 "could not serialize configuration for '{}': {error}",
                 self.config_path.display()
@@ -255,8 +305,11 @@ fn file_error(operation: &str, path: &Path, error: io::Error) -> io::Error {
 /// A local Git root; the knowledge base uses the same representation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Repository {
+    /// Display name, normally derived from the root directory name.
     pub name: String,
+    /// Working-tree root, canonicalized when registered through the CLI.
     pub path: PathBuf,
+    /// On-disk marker; loaded code repositories have this set to false.
     #[serde(default)]
     pub knowledge_base: bool,
 }
