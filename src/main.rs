@@ -2,6 +2,9 @@
 //!
 //! Diagnostics use tracing on stderr; help and lists use stdout. Failed
 //! operations exit with code 1 and unknown top-level commands with code 2.
+mod git;
+mod scan;
+
 use docxiom::config;
 use std::{env, io};
 use tracing::{error, info, warn};
@@ -19,6 +22,9 @@ fn main() {
 
     match argument.as_deref() {
         None | Some("--help") | Some("-h") | Some("help") => print_help(),
+        Some("scan") => scan::scan(),
+        Some("integrate") => scan::integrate(),
+        Some("run") => scan::run(),
         Some("list") => list_repositories(),
         Some("add") | Some("set") => {
             if let Err(error) = change_config() {
@@ -124,6 +130,9 @@ fn print_help() {
           help       Show this help message\n\n\
         Options:\n\
           -h, --help Show this help message\n\n\
-        More commands will be added as the client develops."
+        Planned commands (warning only):\n\
+          scan       Report documentation discrepancies (read-only)\n\
+          integrate  Scan, update documentation, rescan, then merge if resolved\n\
+          run        Repeat integrate at a configurable interval"
     );
 }
