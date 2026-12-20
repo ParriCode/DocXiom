@@ -1,5 +1,6 @@
 [package]
 name = "DocXiom"
+authors = ["Jose Luis Parrilla Fuentes <theparri@protonmail.com>"]
 version = "0.1.0"
 edition = "2024"
 
