@@ -12,12 +12,12 @@
 //! marks the knowledge repository. Loading separates that path from code
 //! repositories; [`DocxiomConfig::save`] reconstructs the marked entry.
 
+use crate::git::repository_root;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    process::Command,
     sync::{OnceLock, RwLock},
 };
 
@@ -312,22 +312,4 @@ pub struct Repository {
     /// On-disk marker; loaded code repositories have this set to false.
     #[serde(default)]
     pub knowledge_base: bool,
-}
-
-/// Resolve a working-tree root using a read-only Git command.
-fn repository_root(path: &Path) -> io::Result<PathBuf> {
-    let path = fs::canonicalize(path)?;
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&path)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path must belong to a Git working tree",
-        ));
-    }
-    let root = String::from_utf8(output.stdout).map_err(io::Error::other)?;
-    fs::canonicalize(root.trim_end_matches(['\r', '\n']))
 }

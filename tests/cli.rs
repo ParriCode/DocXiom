@@ -17,7 +17,9 @@ fn workflow_commands_trace_only_the_planned_calls() {
             .lines()
             .map(|line| {
                 assert!(
-                    line.contains("WARN") && line.ends_with("is not implemented yet"),
+                    line.contains("WARN")
+                        && (line.ends_with("is not implemented yet")
+                            || line.ends_with("skipped in workflow preview")),
                     "{line}"
                 );
                 line.split_whitespace().nth(1).unwrap()

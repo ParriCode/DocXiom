@@ -2,7 +2,6 @@
 //!
 //! Diagnostics use tracing on stderr; help and lists use stdout. Failed
 //! operations exit with code 1 and unknown top-level commands with code 2.
-mod git;
 mod scan;
 
 use docxiom::config;
