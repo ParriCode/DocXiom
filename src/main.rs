@@ -115,8 +115,8 @@ fn change_config() -> io::Result<()> {
 /// Print supported commands without loading or creating configuration.
 fn print_help() {
     println!(
-        "SynXiom\n\n\
-        Usage:\n  synxiom <COMMAND>\n\n\
+        "DocXiom\n\n\
+        Usage:\n  DocXiom <COMMAND>\n\n\
         Commands:\n\
           add <PATH> Register a Git repository\n\
           set <PATH> Set the knowledge repository\n\
