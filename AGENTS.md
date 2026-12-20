@@ -14,8 +14,8 @@ Run `git status --short --branch` and preserve local work. Read the row relevant
 | CLI | [src/main.rs](src/main.rs) | `add <PATH>` registers a source, `set <PATH>` selects the knowledge repository, `list` shows configuration, and `help`, `-h`, `--help` or no arguments show help. |
 | Repository validation and persistence | [src/config.rs](src/config.rs) | `DocxiomConfig` resolves Git roots, checks duplicates, separates the knowledge repository and saves TOML. |
 | Configuration behavior | [tests/config.rs](tests/config.rs) | Integration tests cover initialization, invalid input, round trips, switching the knowledge repository and rollback after a failed save. |
-| Git change detection | [src/git.rs](src/git.rs) | Draft functions only. The CLI still validates roots through configuration. |
-| Scan orchestration | [Architecture](docs/architecture.md) | Planned for `src/scan.rs`. Neither `scan` nor `run` is wired into the CLI. |
+| Git change detection | [src/git.rs](src/git.rs) | Warning-only Git helpers. The CLI still validates roots through configuration. |
+| Scan orchestration | [Architecture](docs/architecture.md) | [src/scan.rs](src/scan.rs) contains warning-only CLI handlers for `scan`, `integrate` and `run`. See [tests/cli.rs](tests/cli.rs). |
 
 Use **DocXiom** throughout the project. Check command dispatch and the manifest before documenting a command.
 
@@ -38,7 +38,7 @@ Read [Git integration and loop prevention](docs/git-integration.md) before chang
 
 ## Intended workflow — planned
 
-Keep the design small. A trigger prepares context for an agent. Start with manual runs, then support a configurable interval (initial target 15 minutes) or a push event.
+Keep `scan` informational and read-only. Only `integrate` coordinates agent edits. Reuse `scan` on the updated documentation against the same source revisions. Stop on failure or unresolved discrepancies. Git differences alone do not block integration. `run` will repeat `integrate` at a configurable interval. Until implemented, trace one example cycle using warnings only.
 
 1. Inspect committed snapshots of the knowledge repository first, then the code repositories. Follow the [integration states](docs/git-integration.md#integration-states) when deciding whether to invoke the agent.
 2. Use deterministic tools to identify relevant changes and related notes. Skip unchanged inputs and clearly irrelevant edits. Preserve uncertain cases for review. Avoid sending entire repositories to the model.

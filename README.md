@@ -44,23 +44,29 @@ planned.
 
 ## Planned scan workflow
 
-The proposed `scan` command will inspect the knowledge repository first,
-then check code repositories. It will analyze committed changes while leaving
-local edits untouched. See [Git integration and loop prevention](docs/git-integration.md).
-The future `run` daemon will schedule the same scan. Neither command is
-available yet.
+These commands currently **only trace planned calls** to stderr. `run` shows
+one cycle and exits. No Git operation, agent, timer or file write occurs.
+A successful exit does not indicate that documentation was verified.
+
+- `scan` will report discrepancies without changing files or calling an agent.
+- `integrate` will stop on any failure and reuse the same scan after agent edits.
+  Git differences may remain even when documentation is correct.
+- `run` will repeat `integrate` at a configurable interval.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Initializing
-    Initializing --> InspectingKnowledgeBase
-    InspectingKnowledgeBase --> InspectingRepositories
-    InspectingRepositories --> AnalyzingChanges
-    AnalyzingChanges --> BuildingContext: Relevant changes
-    AnalyzingChanges --> Completed: No relevant changes
-    BuildingContext --> Completed
-    Completed --> [*]
+flowchart TD
+    Run[run] -->|Configured interval| I[integrate]
+    I --> S[scan]
+    S -->|Discrepancies| A[Agent updates documentation]
+    S -->|No discrepancies| Done[Done]
+    A --> V[scan updated documentation]
+    V -->|Issues remain| Stop[Stop for review]
+    V -->|Resolved| R[Recheck revisions]
+    R -->|Unchanged| M[Merge into integrate]
+    R -->|Changed| Stop
 ```
+
+See [Git integration and loop prevention](docs/git-integration.md).
 
 See the [architecture guide](docs/architecture.md) for module responsibilities,
 failure handling and the context prepared for an agent.

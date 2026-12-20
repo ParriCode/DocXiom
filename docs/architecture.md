@@ -17,10 +17,11 @@ DocXiom/
 │   ├── main.rs                   Command dispatch and console output
 │   ├── lib.rs                    Public library modules
 │   ├── config.rs                 Repository registration and TOML persistence
-│   ├── git.rs                    Git inspection (draft)
-│   └── scan.rs                   Scan state machine (planned)
+│   ├── git.rs                    Git operation traces
+│   └── scan.rs                   Warning-only CLI handlers
 ├── tests/                        Integration tests
-│   └── config.rs                 Configuration loading, updates and rollback
+│   ├── config.rs                 Configuration loading, updates and rollback
+│   └── cli.rs                    Placeholder command behavior
 ├── .gitignore                    Files excluded from version control
 ├── AGENTS.md                     Instructions for coding agents
 ├── Cargo.toml                    Package metadata and dependencies
@@ -40,23 +41,29 @@ See the [CLI examples](../README.md#current-cli).
 
 ## Planned scan
 
-`scan` will run once. The future `run` daemon will schedule the same workflow.
-`src/scan.rs` will manage transitions and `src/git.rs` will inspect Git
-without modifying repositories.
+[scan.rs](../src/scan.rs) and [git.rs](../src/git.rs) currently trace one
+illustrative successful update with warnings. They perform no operations.
+`run` traces one call to `integrate` and exits without scheduling.
+
+In the planned workflow, standalone `scan` ends with a read-only report.
+Only `integrate` can request agent edits. It will reuse `scan` against the
+candidate documentation and the same source revisions. A remaining Git diff
+alone is not a discrepancy. Any failed stage stops the workflow.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Initializing
-    Initializing --> InspectingKnowledgeBase
-    InspectingKnowledgeBase --> InspectingRepositories
-    InspectingRepositories --> AnalyzingChanges
-    AnalyzingChanges --> BuildingContext: Relevant changes
-    AnalyzingChanges --> Completed: No relevant changes
-    BuildingContext --> Completed
-    Completed --> [*]
+flowchart TD
+    Run[run] -->|Configured interval| I[integrate]
+    I --> S[scan]
+    S -->|Discrepancies| A[Agent updates documentation]
+    S -->|No discrepancies| Done[Done]
+    A --> V[scan updated documentation]
+    V -->|Issues remain| Stop[Stop for review]
+    V -->|Resolved| R[Recheck revisions]
+    R -->|Unchanged| M[Merge into integrate]
+    R -->|Changed| Stop
 ```
 
-1. **Knowledge repository.** Check the agent's worktree is clean, then
+1. **Knowledge repository.** Before integration, require a clean agent worktree. During scans,
    identify user commits missing from `integrate`. See the
    [Git integration workflow](git-integration.md) for loop prevention.
 2. **Code repositories.** Compare commits and read files from the inspected
