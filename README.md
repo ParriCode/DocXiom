@@ -45,7 +45,8 @@ planned.
 ## Planned scan workflow
 
 The proposed `scan` command will inspect the knowledge repository first,
-then check code repositories for changes that might affect documentation.
+then check code repositories. It will analyze committed changes while leaving
+local edits untouched. See [Git integration and loop prevention](docs/git-integration.md).
 The future `run` daemon will schedule the same scan. Neither command is
 available yet.
 

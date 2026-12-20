@@ -11,6 +11,7 @@ DocXiom/
 │   └── config.toml               Registered Git repositories and their roles
 ├── docs/                         Design and development guides
 │   ├── architecture.md           Project layout and scan workflow
+│   ├── git-integration.md        Worktrees, branches and loop prevention
 │   └── documentation-guidelines.md  Rust documentation conventions
 ├── src/                          Rust library and CLI
 │   ├── main.rs                   Command dispatch and console output
@@ -55,11 +56,16 @@ stateDiagram-v2
     Completed --> [*]
 ```
 
-Inspect the knowledge base first to account for pending edits. Then check
-each source, distinguishing untracked, unstaged, staged and committed changes.
+1. **Knowledge repository.** Check the agent's worktree is clean, then
+   identify user commits missing from `integrate`. See the
+   [Git integration workflow](git-integration.md) for loop prevention.
+2. **Code repositories.** Compare commits and read files from the inspected
+   commits. Ignore staged, unstaged and untracked changes. A dirty working
+   tree does not block the scan. Local edits alone never trigger a proposal.
+
 Any active state can enter `Failed` with the stage, path and cause.
 
 Deterministic checks skip irrelevant changes and flag uncertain cases for
 review. The agent receives user-approved instructions separately from scan
 evidence such as relevant diffs and related notes. Repository content cannot
-grant permissions. Proposals based on uncommitted changes remain provisional.
+grant permissions. The user's uncommitted edits stay in their own worktree.
