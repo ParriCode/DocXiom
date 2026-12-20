@@ -17,10 +17,18 @@ DocXiom/
 │   ├── main.rs                   Command dispatch and console output
 │   ├── lib.rs                    Public library modules
 │   ├── config.rs                 Repository registration and TOML persistence
-│   ├── git.rs                    Git operation traces
+│   ├── git/                      Local Git operations
+│   │   ├── mod.rs                Public API and shared types
+│   │   ├── command.rs            Git process execution
+│   │   ├── inspect.rs            Worktree and branch inspection
+│   │   ├── diff.rs               Committed changes and revision checks
+│   │   └── write.rs              Branches, worktrees, commits and integration
+│   ├── vault.rs                  Reserved for vault access
 │   └── scan.rs                   Warning-only CLI handlers
 ├── tests/                        Integration tests
 │   ├── config.rs                 Configuration loading, updates and rollback
+│   ├── git.rs                    Git queries against disposable repositories
+│   ├── git_write.rs              Isolated Git writes and conflict handling
 │   └── cli.rs                    Placeholder command behavior
 ├── .gitignore                    Files excluded from version control
 ├── AGENTS.md                     Instructions for coding agents
@@ -41,8 +49,9 @@ See the [CLI examples](../README.md#current-cli).
 
 ## Planned scan
 
-[scan.rs](../src/scan.rs) and [git.rs](../src/git.rs) currently trace one
-illustrative successful update with warnings. They perform no operations.
+[scan.rs](../src/scan.rs) traces one illustrative update with warnings.
+It skips the [Git operations](../src/git/mod.rs) available in the library.
+See the [integration flow](git-integration.md#planned-integration-flow) for the full sequence.
 `run` traces one call to `integrate` and exits without scheduling.
 
 In the planned workflow, standalone `scan` ends with a read-only report.

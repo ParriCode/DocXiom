@@ -38,6 +38,10 @@ implemented.
 
 ## Development status
 
+The `docxiom::git` library inspects local repositories, lists pending commits,
+compares committed files and rechecks revisions.
+It also supports local branch and worktree creation, scoped commits and
+guarded integration. See the [integration flow](docs/git-integration.md#planned-integration-flow).
 DocXiom currently provides an initial CLI for configuring local Git repositories
 and a separate knowledge repository. Change analysis and agent integration are
 planned.
