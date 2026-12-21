@@ -40,43 +40,6 @@ pub(super) fn heading(text: &str) -> String {
     format!("{}  /  {}", paint("1;36", "DocXiom"), paint("1", text))
 }
 
-pub(super) fn help() -> String {
-    format!(
-        r#"{}
-Usage: DocXiom <COMMAND>
-
-{}
-  add <PATH>                Register a source
-  set <PATH>                Select the knowledge base
-  list                      Show registered repositories
-
-{}
-  scan                      Show changes and ranked notes
-    --since REV             Compare against a revision
-    --pretty                Force a readable report
-    --toon                  Print raw TOON (default when piped)
-    --agent                 Request a read-only review
-
-{}
-  agent show                Show current settings
-  agent script <PATH>       Select an executable
-  agent timeout <SECONDS>   Set the execution limit
-  agent instructions <PATH|default>
-  instructions <PATH|default>  Select or reset the review policy
-
-{}
-  integrate                 Preview an integration
-  run                       Preview one scheduled cycle
-
-  help, -h, --help          Show this help"#,
-        heading(env!("CARGO_PKG_VERSION")),
-        paint("1;36", "Repositories"),
-        paint("1;36", "Scan"),
-        paint("1;36", "Agent"),
-        paint("1;33", "Previews only")
-    )
-}
-
 pub(super) fn repositories(config: &DocxiomConfig) -> String {
     let mut rows = vec![
         heading("Repositories"),

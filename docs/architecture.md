@@ -16,7 +16,9 @@ DocXiom/
 │   └── documentation-guidelines.md  Rust documentation conventions
 ├── resources/AGENTS.md           Bundled documentation review instructions
 ├── src/                          Rust library and CLI
-│   ├── main.rs                   Command dispatch and console output
+│   ├── main.rs                   Startup, parsing and exit codes
+│   ├── args.rs                   Clap command definitions
+│   ├── cli.rs                    Typed command dispatch and completions
 │   ├── console.rs                Terminal formatting and color selection
 │   ├── lib.rs                    Public library modules
 │   ├── analysis.rs               Ranked Git and Markdown evidence in TOON
@@ -49,7 +51,9 @@ The CLI creates `.docxiom/` in its working directory, shown here at the project 
 
 ## Current CLI
 
-[main.rs](../src/main.rs) handles commands. [config.rs](../src/config.rs)
+[main.rs](../src/main.rs) parses [Clap arguments](../src/args.rs) and passes
+one command to [cli.rs](../src/cli.rs). Help, version and shell completions
+work without loading configuration. [config.rs](../src/config.rs)
 stores local Git roots in `.docxiom/config.toml`. `add` registers a source,
 `set` selects a separate knowledge repository and `list` shows both roles.
 See the [CLI examples](../README.md#current-cli) and

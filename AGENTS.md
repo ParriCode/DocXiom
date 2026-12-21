@@ -29,7 +29,7 @@ Use **DocXiom** throughout the project. Check command dispatch and the manifest 
 - The CLI resolves `.docxiom/config.toml` relative to the process working directory. Configuration commands may create it. Keep `scan` read-only with `read_existing`. Use a temporary working directory and disposable Git repositories for examples and tests.
 - `DocxiomConfig::instance()` caches initialization, including failures, in a process-wide `OnceLock`. Use `load_config(path)` for independent test fixtures.
 - Validate the complete repository list before separating the knowledge base. Reject ambiguous roles without rewriting the file. Hold the write lock across validation, mutation and persistence. Restore the previous in-memory state if saving fails. The lock only coordinates threads in one process.
-- Keep startup and dispatch in `main.rs` and business logic in library modules. Use `tracing` on stderr for diagnostics and `write_result` for stdout so write failures reach the caller.
+- Keep startup and exit codes in `main.rs`, Clap definitions in [args.rs](src/args.rs), dispatch in [cli.rs](src/cli.rs) and business logic in library modules. Test parsing in [tests/args.rs](tests/args.rs). Use `tracing` on stderr and `write_result` on stdout.
 
 ## Error handling and review
 
