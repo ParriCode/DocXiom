@@ -1,5 +1,33 @@
 use std::process::Command;
 
+#[cfg(unix)]
+#[test]
+fn clap_metadata_and_invalid_arguments_never_initialize_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (args, expected) in [
+        (vec![], "Usage:"),
+        (vec!["--version"], env!("CARGO_PKG_VERSION")),
+        (vec!["help", "scan"], "--since"),
+        (vec!["completions", "zsh"], "#compdef DocXiom"),
+    ] {
+        let out = run(&args);
+        assert!(out.status.success() && out.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&out.stdout).contains(expected));
+    }
+    let invalid = run(&["set", "first", "private_marker"]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&invalid.stderr).contains("private_marker"));
+    assert_eq!(run(&["agent", "missing"]).status.code(), Some(1));
+    assert!(!dir.path().join(".docxiom").exists());
+}
+
 #[test]
 fn workflow_commands_trace_only_the_planned_calls() {
     for name in ["integrate", "run"] {

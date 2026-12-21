@@ -1,44 +1,16 @@
 //! Read-only scan and warning-only integration previews.
-use docxiom::{analysis, config::DocxiomConfig};
-use std::{ffi::OsString, io, path::Path};
+use docxiom::{analysis, args::ScanArgs, config::DocxiomConfig};
+use std::{io, path::Path};
 use tracing::warn;
 
 /// Choose a terminal report or machine-readable output. Only --agent runs a script.
-pub(super) fn scan(args: &[OsString]) -> io::Result<String> {
-    let mut args = args.iter();
-    let mut format = None;
-    let mut since = None;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--since") if since.is_none() => {
-                since = Some(
-                    args.next()
-                        .and_then(|v| v.to_str())
-                        .filter(|v| !v.is_empty() && !v.starts_with('-'))
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "--since requires a UTF-8 revision",
-                            )
-                        })?,
-                );
-            }
-            Some(mode @ ("--agent" | "--toon" | "--pretty")) if format.is_none() => {
-                format = Some(mode)
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "usage: scan [--since REV] [--pretty | --toon | --agent]",
-                ));
-            }
-        }
-    }
+pub(super) fn scan(args: ScanArgs) -> io::Result<String> {
+    let since = args.since.as_deref();
     let config = DocxiomConfig::read_existing(Path::new(".docxiom/config.toml"))?;
-    if format == Some("--pretty") || (format.is_none() && crate::console::interactive()) {
+    if args.pretty || (!args.toon && !args.agent && crate::console::interactive()) {
         return Ok(crate::console::report(&analysis::report(&config, since)?));
     }
-    if format == Some("--agent") {
+    if args.agent {
         #[cfg(unix)]
         {
             if crate::console::interactive() {

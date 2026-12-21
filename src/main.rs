@@ -1,19 +1,15 @@
-//! Console entry point: parse commands and delegate persistence to config.
-//!
-//! Diagnostics use tracing on stderr; help and lists use stdout. Failed
-//! operations exit with code 1 and unknown top-level commands with code 2.
+//! Initialize tracing and translate parser and command outcomes into exit codes.
+mod cli;
 mod console;
 mod scan;
 
-use docxiom::config;
-use std::{
-    env,
-    ffi::OsString,
-    io::{self, Write},
-    path::Path,
-    process::ExitCode,
+use clap::{
+    CommandFactory, Parser,
+    error::{ContextKind, ErrorKind},
 };
-use tracing::{error, info};
+use docxiom::args::Cli;
+use std::{env, io, process::ExitCode};
+use tracing::error;
 
 fn main() -> ExitCode {
     // Keep diagnostics on stderr so command results remain usable on stdout.
@@ -34,136 +30,49 @@ fn main() -> ExitCode {
     }
 }
 
-/// Keep native path arguments intact. Only command names and revisions require UTF-8.
+/// Preserve the CLI exit contract while letting Clap validate arguments.
 fn dispatch() -> io::Result<ExitCode> {
-    let mut args = env::args_os().skip(1);
-    let command = args.next().unwrap_or_else(|| "help".into());
-    match command.to_str() {
-        Some("--help" | "-h" | "help") => print_help()?,
-        Some("scan") => {
-            let context = scan::scan(&args.collect::<Vec<_>>())
-                .map_err(|e| io::Error::new(e.kind(), format!("scan failed: {e}")))?;
-            write_result(format_args!("{context}"))?;
+    let args: Vec<_> = env::args_os().collect();
+    match Cli::try_parse_from(&args) {
+        Ok(parsed) => cli::execute(parsed)?,
+        Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
+            cli::write_result(format_args!("{}", e.to_string().trim_end()))?;
         }
-        Some("integrate") => scan::integrate(),
-        Some("run") => scan::run(),
-        Some("list") => list_repositories()?,
-        Some("agent") => configure_agent(&args.collect::<Vec<_>>())?,
-        Some("instructions") => {
-            configure_agent(&std::iter::once(command).chain(args).collect::<Vec<_>>())?
-        }
-        Some(action @ ("add" | "set")) => change_config(action, args.collect())?,
-        other => {
-            match other {
-                Some(name) => error!("unknown command '{name}'"),
-                None => error!("unknown command: command names must be UTF-8"),
+        Err(e) => {
+            let first = args.get(1).and_then(|arg| arg.to_str());
+            let unknown = first.is_none_or(|name| {
+                !Cli::command()
+                    .get_subcommands()
+                    .any(|cmd| cmd.get_name() == name)
+                    && name != "help"
+            });
+            if unknown {
+                if first.is_none() {
+                    error!("unknown command: command names must be UTF-8");
+                } else if let Some(suggestion) = e.get(ContextKind::SuggestedSubcommand) {
+                    error!("unknown command. Did you mean '{suggestion}'?");
+                } else {
+                    error!("unknown command. Run DocXiom --help for available commands.");
+                }
+                cli::help()?;
+                return Ok(ExitCode::from(2));
             }
-            print_help()?;
-            return Ok(ExitCode::from(2));
+            // Clap's full diagnostic may echo private path or option values.
+            let mut reason = match e.kind() {
+                ErrorKind::InvalidUtf8 => "expected a UTF-8 argument".to_owned(),
+                _ => e.kind().to_string(),
+            };
+            if let Some(hint) = e
+                .get(ContextKind::SuggestedArg)
+                .or_else(|| e.get(ContextKind::SuggestedSubcommand))
+            {
+                reason.push_str(&format!(". Did you mean '{hint}'?"));
+            }
+            if let Some(usage) = e.get(ContextKind::Usage) {
+                reason.push_str(&format!("\n{usage}"));
+            }
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
         }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// Propagate stream failures even when a downstream consumer closes early.
-fn write_result(result: std::fmt::Arguments<'_>) -> io::Result<()> {
-    writeln!(io::stdout().lock(), "{result}").map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("could not write to stdout: {e}. Output may be incomplete."),
-        )
-    })
-}
-
-fn shared_config() -> io::Result<&'static std::sync::RwLock<config::DocxiomConfig>> {
-    config::DocxiomConfig::instance().map_err(|e| io::Error::new(e.kind(), e))
-}
-
-/// Print registered roots, highlighting the knowledge repository.
-fn list_repositories() -> io::Result<()> {
-    let config = shared_config()?
-        .read()
-        .map_err(|_| io::Error::other("configuration read lock poisoned"))?;
-    if console::interactive() {
-        return write_result(format_args!("{}", console::repositories(&config)));
-    }
-    if let Some(path) = &config.git_knowledge_database {
-        write_result(format_args!("- [knowledge base]: {}", path.display()))?;
-    } else if config.git_repositories.is_empty() {
-        write_result(format_args!("No repositories configured."))?;
-    }
-    for repo in &config.git_repositories {
-        write_result(format_args!("- {}: {}", repo.name, repo.path.display()))?;
-    }
-    Ok(())
-}
-
-/// Inspect or update settings without invoking an agent.
-fn configure_agent(args: &[OsString]) -> io::Result<()> {
-    match args {
-        [show] if show == "show" => {
-            let settings = shared_config()?
-                .read()
-                .map_err(|_| io::Error::other("configuration read lock poisoned"))?
-                .agent
-                .clone()
-                .unwrap_or_default();
-            let script = if settings.script.as_os_str().is_empty() {
-                "not configured".to_owned()
-            } else {
-                settings.script.display().to_string()
-            };
-            if console::interactive() {
-                return write_result(format_args!(
-                    "{}\n  Script         {}\n  Instructions   {}\n  Timeout        {} s",
-                    console::heading("Agent settings"),
-                    console::safe(&script),
-                    console::safe(&settings.instructions.display().to_string()),
-                    settings.timeout
-                ));
-            }
-            write_result(format_args!(
-                "Script: {script}\nInstructions: {}\nTimeout: {} s",
-                settings.instructions.display(),
-                settings.timeout
-            ))
-        }
-        [option, value] => {
-            let mut config = shared_config()?
-                .write()
-                .map_err(|_| io::Error::other("configuration write lock poisoned"))?;
-            config.set_agent_option(option.to_str().unwrap_or_default(), value)?;
-            info!("Agent settings saved.");
-            Ok(())
-        }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: agent show | agent script <PATH> | agent instructions <PATH|default> | agent timeout <SECONDS>",
-        )),
-    }
-}
-
-/// Hold the write lock throughout validation, mutation, and persistence.
-fn change_config(action: &str, args: Vec<OsString>) -> io::Result<()> {
-    let [path] = args.as_slice() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: add <PATH> | set <PATH>",
-        ));
-    };
-    let mut config = shared_config()?
-        .write()
-        .map_err(|_| io::Error::other("configuration write lock poisoned"))?;
-    if action == "add" {
-        config.add_repository(Path::new(path))?;
-        info!("Repository added.");
-    } else if config.set_database(Path::new(path))? {
-        info!("Knowledge database set.");
-    }
-    Ok(())
-}
-
-/// Print supported commands without loading or creating configuration.
-fn print_help() -> io::Result<()> {
-    write_result(format_args!("{}", console::help()))
 }

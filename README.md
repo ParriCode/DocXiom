@@ -83,12 +83,19 @@ With Rust, Cargo, and Git installed, run from the source checkout:
 
 ```bash
 cargo run -- --help
+cargo run -- scan --help
+cargo run -- --version
 cargo run -- add /path/to/code
 cargo run -- set /path/to/knowledge
 cargo run -- list
 cargo run -- scan
 cargo run -- scan --since HEAD~3
 ```
+
+Each invocation handles one command. To generate Zsh completions for the
+installed `DocXiom` executable, run `cargo run -q -- completions zsh > _DocXiom`.
+Place the generated file in a directory on Zsh's `fpath` before running
+`compinit`. See `completions --help` for other shells.
 
 Replace the example paths with existing local Git working trees. The configuration
 commands read or create `.docxiom/config.toml` relative to the working directory. They
