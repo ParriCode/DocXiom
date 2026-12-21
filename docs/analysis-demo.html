@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DocXiom · Inside a scan</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101923;color:#e3edf6;font:16px/1.6 system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:36px 24px}h1{font-size:36px;margin:0}h2{font-size:19px}
+p{color:#bacbd8}button{background:#203545;color:#e3edf6;border:1px solid #536a7c;border-radius:8px;padding:10px 16px;cursor:pointer}
+button:disabled{opacity:.35;cursor:default}button:focus-visible{outline:3px solid #ffca80}nav{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:24px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.card{background:#172633;border:1px solid #304554;border-radius:12px;padding:18px;min-width:0}
+pre,code{font:13px/1.6 ui-monospace,monospace}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#c8e8f4}svg{width:100%;height:auto}
+line{stroke:#6f8999;stroke-width:2}.node rect{fill:#233b4b;stroke:#7692a2;stroke-width:2}.node text{fill:#e3edf6;font-size:14px}
+.direct rect{fill:#155c52;stroke:#7ee4bf}.neighbor rect{fill:#254d82;stroke:#8ab9ff}.active rect{stroke:#ffca80;stroke-width:4}
+.node{cursor:pointer}.muted{color:#a5bac9}.status{border-left:4px solid #ffca80;padding-left:16px;min-height:80px}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:9px;border-bottom:1px solid #304554}
+@media(max-width:760px){.grid{grid-template-columns:1fr}main{padding:20px 14px}h1{font-size:28px}}
+</style>
+<main>
+<p>DOCXIOM / INTERACTIVE GUIDE</p>
+<h1>Inside a scan</h1>
+<p>A fictional, fixed example of the Rust data structures. Step through the functions, then select a note to inspect its evidence.</p>
+<nav><button id="prev">← Previous</button><button id="next">Next →</button><button id="reset">Reset</button><span id="counter"></span></nav>
+<section class="status" aria-live="polite"><strong id="stage"></strong><p id="description"></p></section>
+<div class="grid">
+<section class="card"><h2>1. Inputs in memory</h2><pre id="inputs"></pre>
+<p class="muted">Vec stores a sequence. BTreeSet stores unique sorted values. BTreeMap stores sorted key → value pairs. These are Rust collections, independent of how their nodes occupy memory.</p></section>
+<section class="card"><h2>2. Wikilink graph</h2>
+<svg viewBox="0 0 540 250" aria-label="Directed links between five notes" role="img">
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="#6f8999"/></marker></defs>
+<g marker-end="url(#arrow)"><line x1="155" y1="55" x2="220" y2="55"/><line x1="385" y1="55" x2="330" y2="55"/><line x1="445" y1="160" x2="445" y2="80"/></g>
+<g id="nodes"></g></svg>
+<p class="muted">Arrow = “links to”. Green = direct text match. Blue = added through a link. Gold outline = the note currently inspected. Gray = excluded.</p>
+<pre id="graph"></pre></section>
+<section class="card"><h2>3. Inspect a note</h2><label>Note <select id="note"></select></label><pre id="record"></pre><pre id="evidence"></pre></section>
+<section class="card"><h2>4. Accumulated result</h2><pre id="found"></pre><div id="ranking"></div></section>
+</div>
+<p>The page illustrates a fixed example. It does not read repositories or execute Rust. Actual analysis reads committed Markdown once, searches that text in memory, then follows links one hop from the original matches. Ambiguous note names are skipped.</p>
+<p><a style="color:#8ab9ff" href="architecture.md">Architecture</a> · Source functions in src/analysis.rs · LinkGraph fields verified against the installed VaultDB source.</p>
+</main>
+<script>
+const notes=[
+ {name:"DocXiom",body:"src/config.rs sets timeout.\n[[Redis]]",x:15,y:30},
+ {name:"Redis",body:"timeout controls cache requests.",x:220,y:30},
+ {name:"Infrastructure",body:"[[Redis]]",x:385,y:30},
+ {name:"Operations",body:"[[Infrastructure]]",x:385,y:160},
+ {name:"Cooking",body:"A recipe.",x:15,y:160}
+];
+const outgoing={DocXiom:["Redis"],Infrastructure:["Redis"],Operations:["Infrastructure"]};
+const incoming={Redis:["DocXiom","Infrastructure"],Infrastructure:["Operations"]};
+const refs=["timeout"],paths=[["config.rs",5],["src/config.rs",8]];
+const steps=[
+ ["Loaded snapshot","KnowledgeBase holds records: Vec<Record> and graph: LinkGraph. No notes have been searched."],
+ ["Prepare search keys","refs is a BTreeSet<String> of unique extracted terms. paths is a BTreeMap<String, usize> of filenames and relative paths with weights."],
+ ...notes.map(n=>["find_related_documents → "+n.name,"Search the virtual title (line 0), then each raw Markdown line (starting at 1). Keep the first occurrence of each matching key."]),
+ ["analyze_links","Freeze the original match keys: DocXiom.md and Redis.md. Add their incoming and outgoing neighbors. Infrastructure is added, but its neighbor Operations is not explored."],
+ ["build_report","Add all distinct hit weights and min(via.len(), 2). Sort by descending weight. Even original matches can receive link evidence."]
+];
+let step=0;
+const el=id=>document.getElementById(id);
+function ordered(entries){return Object.fromEntries([...entries].sort(([a],[b])=>a<b?-1:a>b?1:0))}
+function snapshot(){
+ const found={};
+ for(const note of notes.slice(0,Math.max(0,Math.min(5,step-1)))){
+  const hits={};
+  [note.name,...note.body.split("\n")].forEach((line,i)=>{
+   const lower=line.toLowerCase(),words=lower.split(/[^\p{L}\p{N}_]+/u);
+   for(const word of words)if(refs.includes(word)&&!(word in hits))hits[word]=[i,3];
+   for(const [path,weight]of paths)if(lower.includes(path)&&!(path in hits))hits[path]=[i,weight];
+  });
+  if(Object.keys(hits).length)found[note.name+".md"]={hits:ordered(Object.entries(hits)),via:[]};
+ }
+ if(step>=7)for(const source of Object.keys(found)){
+  const name=source.slice(0,-3);
+  for(const target of [...(incoming[name]||[]),...(outgoing[name]||[])]){
+   if(target===name)continue;
+   const entry=found[target+".md"]??={hits:{},via:[]};
+   if(!entry.via.includes(source))entry.via.push(source);
+   entry.via.sort();
+  }
+ }
+ return ordered(Object.entries(found));
+}
+function render(){
+ const found=snapshot(),selected=el("note").value;
+ el("counter").textContent=(step+1)+" / "+steps.length;
+ el("stage").textContent=steps[step][0];el("description").textContent=steps[step][1];
+ el("prev").disabled=step===0;el("next").disabled=step===steps.length-1;
+ el("inputs").textContent='KnowledgeBase {\n  tip: "example-commit",\n  records: Vec<Record> ['+notes.map(n=>n.name+".md").join(", ")+'],\n  graph: LinkGraph\n}\n\nfiles: Vec<PathBuf> ["src/config.rs"]\n'+(step?'refs: BTreeSet<String> {"timeout"}\npaths: BTreeMap<String, usize> {\n  "config.rs": 5, "src/config.rs": 8\n}':'Search keys not prepared yet.');
+ el("graph").textContent="LinkGraph\n"+JSON.stringify({outgoing,incoming,name_to_paths:Object.fromEntries(notes.map(n=>[n.name,[n.name+".md"]])),records_by_name:"name → Record (the note text and fields)"},null,2);
+ el("nodes").innerHTML=notes.map(n=>{
+  const e=found[n.name+".md"],c=e?(Object.keys(e.hits).length?"direct":"neighbor"):"";
+  return '<g class="node '+c+(step>=2&&step<=6&&notes[step-2].name===n.name?' active':'')+'" data-name="'+n.name+'"><rect x="'+n.x+'" y="'+n.y+'" width="140" height="50" rx="8"/><text x="'+(n.x+9)+'" y="'+(n.y+30)+'">'+n.name+'</text></g>';
+ }).join("");
+ const note=notes.find(n=>n.name===selected);
+ el("record").textContent='Record {\n  path: "'+note.name+'.md",\n  fields: {},\n  raw_content: '+JSON.stringify(note.body)+'\n}';
+ el("evidence").textContent=found[selected+".md"]?'Evidence { hits: key → [line, weight], via: unique source paths }\n'+JSON.stringify(found[selected+".md"],null,2):"No evidence collected for this note.";
+ el("found").textContent="found: BTreeMap<PathBuf, Evidence>\n"+JSON.stringify(found,null,2);
+ el("ranking").replaceChildren();
+ if(step===8){
+  const table=document.createElement("table");
+  table.innerHTML="<tr><th>Note</th><th>Hits + links</th><th>Total</th></tr>"+Object.entries(found).map(([name,e])=>({name,hits:Object.values(e.hits).reduce((sum,[,w])=>sum+w,0),links:Math.min(e.via.length,2)})).sort((a,b)=>(b.hits+b.links)-(a.hits+a.links)).map(r=>'<tr><td>'+r.name+'</td><td>'+r.hits+' + '+r.links+'</td><td>'+(r.hits+r.links)+'</td></tr>').join("");
+  el("ranking").append(table);
+ }
+}
+for(const n of notes){const option=document.createElement("option");option.value=n.name;option.textContent=n.name+".md";el("note").append(option)}
+el("prev").onclick=()=>{step--;render()};el("next").onclick=()=>{step++;if(step>=2&&step<=6)el("note").value=notes[step-2].name;render()};
+el("reset").onclick=()=>{step=0;el("note").value="DocXiom";render()};el("note").onchange=render;
+el("nodes").onclick=e=>{const node=e.target.closest("[data-name]");if(node){el("note").value=node.dataset.name;render()}};
+render();
+</script>
+</html>

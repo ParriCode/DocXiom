@@ -11,21 +11,26 @@ DocXiom/
 │   └── config.toml               Registered Git repositories and their roles
 ├── docs/                         Design and development guides
 │   ├── architecture.md           Project layout and scan workflow
+│   ├── error-handling.md         Recovery and diagnostic conventions
 │   ├── git-integration.md        Worktrees, branches and loop prevention
 │   └── documentation-guidelines.md  Rust documentation conventions
 ├── src/                          Rust library and CLI
 │   ├── main.rs                   Command dispatch and console output
 │   ├── lib.rs                    Public library modules
+│   ├── analysis.rs               Ranked Git and Markdown evidence in TOON
+│   ├── agent.rs                  External script execution on Unix
 │   ├── config.rs                 Repository registration and TOML persistence
+│   ├── failure.rs                I/O error context and secondary failures
 │   ├── git/                      Local Git operations
 │   │   ├── mod.rs                Public API and shared types
 │   │   ├── command.rs            Git process execution
 │   │   ├── inspect.rs            Worktree and branch inspection
 │   │   ├── diff.rs               Committed changes and revision checks
 │   │   └── write.rs              Branches, worktrees, commits and integration
-│   ├── vault.rs                  Reserved for vault access
-│   └── scan.rs                   Warning-only CLI handlers
+│   └── scan.rs                   Scan dispatch and integration previews
 ├── tests/                        Integration tests
+│   ├── analysis.rs               Snapshot isolation, ranking and TOON output
+│   ├── agent.rs                  Script protocol and deadlines
 │   ├── config.rs                 Configuration loading, updates and rollback
 │   ├── git.rs                    Git queries against disposable repositories
 │   ├── git_write.rs              Isolated Git writes and conflict handling
@@ -45,12 +50,50 @@ The CLI creates `.docxiom/` in its working directory, shown here at the project 
 [main.rs](../src/main.rs) handles commands. [config.rs](../src/config.rs)
 stores local Git roots in `.docxiom/config.toml`. `add` registers a source,
 `set` selects a separate knowledge repository and `list` shows both roles.
-See the [CLI examples](../README.md#current-cli).
+See the [CLI examples](../README.md#current-cli) and
+[failure handling before integration](git-integration.md#failure-handling-before-integration).
+
+## Scan evidence
+
+Open the [interactive analysis demo](analysis-demo.html) in a browser to inspect
+the in-memory records, term sets, link maps and evidence from a fixed example.
+
+The CLI reads existing configuration without creating it. Git supplies the
+vault HEAD's regular Markdown blobs. VaultDB parses their frontmatter and
+builds the wikilink graph. Each source uses a pinned base and tip. Zero-context
+patches provide added and removed lines. File indexes start at 1 in `files`.
+Removed line numbers refer to the base, added numbers to the tip.
+
+Rank notes by distinct case-insensitive matches in the filename stem, YAML
+and body. Each path substring scores 8, basename 5 and whole term 3. Count
+each key once. Each linked direct match adds 1, capped at 2. Expand one hop
+in either direction and skip ambiguous titles. Break ties by path.
+
+The TOON report keeps the first 40 changed lines (160 characters each) and
+12 highest-ranked notes per source. Omission counts describe discarded rows.
+Each note shows up to six `term@line` references (0 means title) and two link
+origins. Scores prioritize review and do not measure correctness.
+
+## External agent
+
+Call [agent::execute](../src/agent.rs) with the [agent settings](../README.md#external-agent-scripts),
+an isolated workspace and the TOON string. The library starts the executable
+directly in that directory with the caller's permissions and environment.
+Only use trusted settings. The caller must enforce isolation and review edits.
+
+- Read untrusted TOON from stdin through EOF. Read trusted policy separately
+  from the absolute path in `DOCXIOM_INSTRUCTIONS`. The script must pass both
+  to its provider. `DOCXIOM_WORKSPACE` identifies the working directory.
+- Exit 0 with UTF-8 stdout up to 4 MiB. The caller receives the text and duration.
+  On failure, return a nonzero exit code. `AgentFailure` keeps up to 8 KiB of
+  stderr for inspection and omits the contents from diagnostics.
+- Keep subprocesses in the same process group so the timeout can stop them.
+  Inspect any partial changes before retrying.
 
 ## Planned scan
 
-[scan.rs](../src/scan.rs) traces one illustrative update with warnings.
-It skips the [Git operations](../src/git/mod.rs) available in the library.
+[scan.rs](../src/scan.rs) runs analysis for standalone scans. Integration
+previews trace one illustrative update without executing Git writes or scans.
 See the [integration flow](git-integration.md#planned-integration-flow) for the full sequence.
 `run` traces one call to `integrate` and exits without scheduling.
 
