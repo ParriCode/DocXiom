@@ -2,7 +2,7 @@ use std::process::Command;
 
 #[test]
 fn workflow_commands_trace_only_the_planned_calls() {
-    for name in ["scan", "integrate", "run"] {
+    for name in ["integrate", "run"] {
         let output = Command::new(env!("CARGO_BIN_EXE_DocXiom"))
             .arg(name)
             .env("NO_COLOR", "1")
@@ -36,20 +36,61 @@ fn workflow_commands_trace_only_the_planned_calls() {
                 )
             })
             .collect();
-        if name == "scan" {
-            assert_eq!(stages, ["scan"]);
-        } else {
-            assert_eq!(
-                stages,
-                [
-                    "integrate",
-                    "scan",
-                    "update_documentation",
-                    "scan",
-                    "git::merge_into_integrate"
-                ]
-            );
-        }
+
+        assert_eq!(
+            stages,
+            [
+                "integrate",
+                "scan",
+                "update_documentation",
+                "scan",
+                "git::merge_into_integrate"
+            ]
+        );
         assert!(calls.contains(&"git::committed_diff"));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_command_and_revision_bytes_have_distinct_exit_codes() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    for (prefix, code) in [(vec![], 2), (vec!["scan", "--since"], 1)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+            .args(prefix)
+            .arg(OsStr::from_bytes(b"\xff"))
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{log}");
+        assert!(log.contains("UTF-8") && !log.contains("panicked"));
+        if code == 1 {
+            assert!(out.stdout.is_empty());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_stdout_write_is_reported_once() {
+    let out = Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+        .arg("help")
+        .stdout(std::fs::File::create("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    assert_eq!(log.matches("stdout").count(), 1);
+    assert!(!log.contains("panicked"));
+}
+
+#[test]
+fn unknown_command_returns_usage_and_code_two() {
+    let out = Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+        .arg("unknown")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage:"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown command"));
 }

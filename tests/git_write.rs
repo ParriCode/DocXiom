@@ -209,3 +209,53 @@ fn divergent_history_requires_review_without_moving_integrate() {
         assert_eq!(git(&w, &["rev-parse", "HEAD"]), id);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_parent_is_not_a_deleted_or_invalid_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let (w, _) = f.agent();
+    let folder = w.join("locked");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("note.md"), "test").unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+    let probe = folder.join("note.md").symlink_metadata();
+    let result = git::commit_changes(&w, &["locked/note.md".into()], "docs: update");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    if probe.is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+}
+
+#[test]
+fn missing_worktree_branch_reports_operation_even_with_quiet_git() {
+    let f = Fixture::new();
+    let dest = f.0.join("agent");
+    let error = git::create_worktree(&f.user(), &dest, "missing").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("branch"));
+    assert!(!dest.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn registration_failure_reports_the_existing_checkout() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let f = Fixture::new();
+    // Git accepts this repository path, but its absolute metadata path
+    // cannot be decoded by the text query used to locate the agent marker.
+    let repo = f.0.join(OsStr::from_bytes(b"repo-\xff"));
+    fs::rename(f.user(), &repo).unwrap();
+    git::create_branch(&repo, "docs-update", "HEAD").unwrap();
+    let dest = f.0.join("agent");
+    let err = git::create_worktree(&repo, &dest, "docs-update").unwrap_err();
+    assert!(dest.join(".git").is_file(), "{err}");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("worktree created"), "{err}");
+    assert!(err.to_string().contains("git worktree list"));
+    assert_eq!(git(&dest, &["branch", "--show-current"]), "docs-update");
+}

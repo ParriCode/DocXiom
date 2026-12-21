@@ -2,11 +2,12 @@
 
 use super::{
     MergeResult, RepositoryStatus,
-    command::{execute_git, git_text, invoke},
+    command::{execute_git, git_failure, git_text, invoke},
     current_branch,
     diff::{commit_id, paths},
     repository_root, repository_status,
 };
+use crate::failure::{with_context, with_secondary};
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
@@ -57,10 +58,23 @@ fn marker(root: &Path) -> io::Result<PathBuf> {
 ///
 /// # Errors
 /// Rejects existing destinations, missing or busy branches and failed checkouts.
-/// If registration fails after checkout, the worktree remains for inspection.
+/// A missing local branch returns [`io::ErrorKind::NotFound`]. If registration
+/// fails after checkout, the worktree remains for inspection. Check the
+/// destination and `git worktree list` before retrying.
 pub fn create_worktree(repository: &Path, destination: &Path, branch: &str) -> io::Result<PathBuf> {
     let reference = branch_ref(branch)?;
-    execute_git(repository, &["show-ref", "--verify", "--quiet", &reference])?;
+    execute_git(repository, &["check-ref-format", &reference])?;
+    let out = invoke(repository, &["show-ref", "--verify", "--quiet", &reference])?;
+    match out.status.code() {
+        Some(0) => {}
+        Some(1) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "worktree branch does not exist (git show-ref exited with status 1)",
+            ));
+        }
+        _ => return Err(git_failure(repository, "show-ref", &out)),
+    }
     let dest = std::path::absolute(destination)?;
     if dest.try_exists()? {
         return Err(io::Error::new(
@@ -74,24 +88,51 @@ pub fn create_worktree(repository: &Path, destination: &Path, branch: &str) -> i
     execute_git(
         repository,
         &["worktree", "add", "--no-guess-remote", "--", name, branch],
-    )?;
-    let root = dest.canonicalize()?;
+    )
+    .map_err(|e| worktree_error(e, &dest, "worktree checkout failed"))?;
+    register_worktree(&dest, branch)
+        .map_err(|e| worktree_error(e, &dest, "worktree created but registration failed"))
+}
+
+fn worktree_error(error: io::Error, dest: &Path, stage: &str) -> io::Error {
+    let label = dest.file_name().unwrap_or(dest.as_os_str());
+    with_context(
+        error,
+        format!(
+            "{stage} for {label:?}. Inspect the destination and git worktree list before retrying"
+        ),
+    )
+}
+
+fn register_worktree(dest: &Path, branch: &str) -> io::Result<PathBuf> {
+    let root = dest
+        .canonicalize()
+        .map_err(|e| with_context(e, "cannot resolve new worktree"))?;
     if current_branch(&root)?.as_deref() != Some(branch) {
         return Err(invalid("unexpected worktree branch"));
     }
-    fs::write(marker(&root)?, branch)?;
+    let marker = marker(&root).map_err(|e| with_context(e, "cannot locate agent marker"))?;
+    fs::write(marker, branch).map_err(|e| with_context(e, "cannot write agent marker"))?;
     Ok(root)
 }
 
 fn agent_root(path: &Path) -> io::Result<PathBuf> {
     let root = repository_root(path)?;
-    if root != path.canonicalize()? || !root.join(".git").is_file() {
+    if root != path.canonicalize()?
+        || !root
+            .join(".git")
+            .symlink_metadata()
+            .map_err(|e| with_context(e, "cannot inspect worktree metadata"))?
+            .is_file()
+    {
         return Err(invalid("expected a linked agent worktree root"));
     }
     let branch =
         current_branch(&root)?.ok_or_else(|| invalid("agent worktree has detached HEAD"))?;
     if !(branch == "docs-update" || branch.starts_with("fix/"))
-        || fs::read_to_string(marker(&root)?)? != branch
+        || fs::read_to_string(marker(&root)?)
+            .map_err(|e| with_context(e, "cannot read agent marker"))?
+            != branch
     {
         return Err(invalid(
             "expected a DocXiom worktree on its assigned docs-update or fix branch",
@@ -127,7 +168,8 @@ fn file_name<'a>(root: &Path, file: &'a Path, staged: &[PathBuf]) -> io::Result<
                 return Err(invalid("expected a tracked file deletion"));
             }
         }
-        _ => {
+        Err(e) => return Err(with_context(e, "cannot inspect selected file")),
+        Ok(_) => {
             return Err(invalid(
                 "directories, symlinks and external paths are not allowed",
             ));
@@ -142,7 +184,9 @@ fn file_name<'a>(root: &Path, file: &'a Path, staged: &[PathBuf]) -> io::Result<
 ///
 /// # Errors
 /// Rejects invalid files, conflicts, unrelated staged edits and blank messages.
-/// If Git fails after staging, selected edits may remain staged for review.
+/// Only a missing path is considered for deletion. Other metadata errors
+/// propagate before staging. If Git fails after staging, selected edits may
+/// remain staged for review.
 pub fn commit_changes(
     worktree: &Path,
     files: &[PathBuf],
@@ -214,9 +258,7 @@ fn ancestor(path: &Path, a: &str, b: &str) -> io::Result<bool> {
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(io::Error::other(
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )),
+        _ => Err(git_failure(path, "merge-base", &out)),
     }
 }
 
@@ -270,9 +312,7 @@ pub fn merge_into_integrate(
                 )?;
                 Ok(MergeResult::Conflict { files })
             }
-            _ => Err(io::Error::other(
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            )),
+            _ => Err(git_failure(&root, "merge-tree", &out)),
         };
     }
     let worktrees = execute_git(&root, &["worktree", "list", "--porcelain", "-z"])?;
@@ -286,10 +326,11 @@ pub fn merge_into_integrate(
         &root,
         &["update-ref", "--no-deref", TARGET, &candidate, &tip],
     ) {
-        if commit_id(&root, TARGET)? != tip {
-            return Ok(MergeResult::RevisionChanged);
-        }
-        return Err(e);
+        return match commit_id(&root, TARGET) {
+            Ok(current) if current != tip => Ok(MergeResult::RevisionChanged),
+            Ok(_) => Err(e),
+            Err(check) => Err(with_secondary(e, "could not recheck integrate", check)),
+        };
     }
     Ok(MergeResult::Merged { commit: candidate })
 }

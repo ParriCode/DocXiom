@@ -5,10 +5,16 @@
 mod scan;
 
 use docxiom::config;
-use std::{env, io};
-use tracing::{error, info, warn};
+use std::{
+    env,
+    ffi::OsString,
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+};
+use tracing::{error, info};
 
-fn main() {
+fn main() -> ExitCode {
     // Keep diagnostics on stderr so command results remain usable on stdout.
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
@@ -17,121 +23,107 @@ fn main() {
         .without_time()
         .init();
 
-    let argument = env::args().nth(1);
-
-    match argument.as_deref() {
-        None | Some("--help") | Some("-h") | Some("help") => print_help(),
-        Some("scan") => scan::scan(),
-        Some("integrate") => scan::integrate(),
-        Some("run") => scan::run(),
-        Some("list") => list_repositories(),
-        Some("add") | Some("set") => {
-            if let Err(error) = change_config() {
-                error!("{error}");
-                std::process::exit(1);
-            }
-        }
-        Some(command) => {
-            warn!("unknown command '{command}'");
-            print_help();
-            std::process::exit(2);
+    match dispatch() {
+        Ok(code) => code,
+        Err(error) => {
+            error!("{error}");
+            ExitCode::FAILURE
         }
     }
 }
 
-/// Load shared state and print it while holding a read lock.
-fn list_repositories() {
-    match config::DocxiomConfig::instance() {
-        Ok(shared) => {
-            let config = match shared.read() {
-                Ok(config) => config,
-                Err(error) => {
-                    error!("configuration lock failed: {error}");
-                    std::process::exit(1);
-                }
-            };
-            print_repositories(&config);
+/// Keep native path arguments intact. Only command names and revisions require UTF-8.
+fn dispatch() -> io::Result<ExitCode> {
+    let mut args = env::args_os().skip(1);
+    let command = args.next().unwrap_or_else(|| "help".into());
+    match command.to_str() {
+        Some("--help" | "-h" | "help") => print_help()?,
+        Some("scan") => {
+            let context = scan::scan(&args.collect::<Vec<_>>())
+                .map_err(|e| io::Error::new(e.kind(), format!("scan failed: {e}")))?;
+            write_result(format_args!("{context}"))?;
         }
-        Err(error) => {
-            error!("could not load .docxiom/config.toml: {error}");
-            std::process::exit(1);
+        Some("integrate") => scan::integrate(),
+        Some("run") => scan::run(),
+        Some("list") => list_repositories()?,
+        Some(action @ ("add" | "set")) => change_config(action, args.collect())?,
+        other => {
+            match other {
+                Some(name) => error!("unknown command '{name}'"),
+                None => error!("unknown command: command names must be UTF-8"),
+            }
+            print_help()?;
+            return Ok(ExitCode::from(2));
         }
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Propagate stream failures even when a downstream consumer closes early.
+fn write_result(result: std::fmt::Arguments<'_>) -> io::Result<()> {
+    writeln!(io::stdout().lock(), "{result}").map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("could not write to stdout: {e}. Output may be incomplete."),
+        )
+    })
+}
+
+fn shared_config() -> io::Result<&'static std::sync::RwLock<config::DocxiomConfig>> {
+    config::DocxiomConfig::instance().map_err(|e| io::Error::new(e.kind(), e))
 }
 
 /// Print registered roots, highlighting the knowledge repository.
-fn print_repositories(config: &config::DocxiomConfig) {
+fn list_repositories() -> io::Result<()> {
+    let config = shared_config()?
+        .read()
+        .map_err(|_| io::Error::other("configuration read lock poisoned"))?;
     if let Some(path) = &config.git_knowledge_database {
-        println!("- [knowledge base]: {}", path.display());
+        write_result(format_args!("- [knowledge base]: {}", path.display()))?;
+    } else if config.git_repositories.is_empty() {
+        write_result(format_args!("No repositories configured."))?;
     }
-    match config {
-        config if config.git_repositories.is_empty() => {
-            if config.git_knowledge_database.is_none() {
-                println!("No repositories configured.");
-            }
-        }
-        config => {
-            for repository in &config.git_repositories {
-                let marker = if repository.knowledge_base {
-                    " [knowledge base]"
-                } else {
-                    ""
-                };
-                println!(
-                    "- {}{}: {}",
-                    repository.name,
-                    marker,
-                    repository.path.display()
-                );
-            }
-        }
+    for repo in &config.git_repositories {
+        write_result(format_args!("- {}: {}", repo.name, repo.path.display()))?;
     }
+    Ok(())
 }
 
 /// Hold the write lock throughout validation, mutation, and persistence.
-///
-/// # Errors
-///
-/// Returns invalid-argument, initialization, poisoned-lock, or operation errors.
-fn change_config() -> io::Result<()> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    if args.len() != 2 || !matches!(args[0].to_str(), Some("add") | Some("set")) {
+fn change_config(action: &str, args: Vec<OsString>) -> io::Result<()> {
+    let [path] = args.as_slice() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "usage: add <PATH> | set <PATH>",
         ));
-    }
-    let shared =
-        config::DocxiomConfig::instance().map_err(|error| io::Error::other(error.to_string()))?;
-    let mut config = shared
+    };
+    let mut config = shared_config()?
         .write()
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    if args[0] == "add" {
-        config.add_repository(std::path::Path::new(&args[1]))?;
+        .map_err(|_| io::Error::other("configuration write lock poisoned"))?;
+    if action == "add" {
+        config.add_repository(Path::new(path))?;
         info!("Repository added.");
-    } else {
-        if config.set_database(std::path::Path::new(&args[1]))? {
-            info!("Knowledge database set.");
-        }
+    } else if config.set_database(Path::new(path))? {
+        info!("Knowledge database set.");
     }
     Ok(())
 }
 
 /// Print supported commands without loading or creating configuration.
-fn print_help() {
-    println!(
+fn print_help() -> io::Result<()> {
+    write_result(format_args!(
         "DocXiom\n\n\
         Usage:\n  DocXiom <COMMAND>\n\n\
         Commands:\n\
           add <PATH> Register a Git repository\n\
           set <PATH> Set the knowledge repository\n\
+          scan [--since REV]  Print committed evidence as TOON\n\
           list       List configured repositories\n\
           help       Show this help message\n\n\
         Options:\n\
           -h, --help Show this help message\n\n\
         Planned commands (warning only):\n\
-          scan       Report documentation discrepancies (read-only)\n\
           integrate  Scan, update documentation, rescan, then merge if resolved\n\
           run        Repeat integrate at a configurable interval"
-    );
+    ))
 }

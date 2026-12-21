@@ -15,6 +15,7 @@
 use crate::git::repository_root;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -31,6 +32,9 @@ static CONFIG: OnceLock<Result<RwLock<DocxiomConfig>, io::Error>> = OnceLock::ne
 /// and rollback performed by [`Self::add_repository`] and [`Self::set_database`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DocxiomConfig {
+    /// Optional external agent. Loading settings never runs the script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<crate::agent::AgentConfig>,
     /// Code sources in registration order, excluding the knowledge repository.
     #[serde(default, rename = "repositories")]
     pub git_repositories: Vec<Repository>,
@@ -39,6 +43,8 @@ pub struct DocxiomConfig {
     pub git_knowledge_database: Option<PathBuf>,
     #[serde(skip)]
     config_path: PathBuf,
+    #[serde(skip)]
+    knowledge_name: Option<String>,
 }
 
 impl DocxiomConfig {
@@ -61,14 +67,14 @@ impl DocxiomConfig {
     /// Missing parent directories are created before initializing the file.
     /// Existing files are never truncated during loading.
     /// Paths in the file are retained as written; loading does not invoke Git
-    /// or verify repository existence. Complete validation is a placeholder.
-    /// If multiple entries are marked as knowledge bases, the first is selected
-    /// and all marked entries are excluded from the code vector.
+    /// or verify repository existence. Before splitting roles, both loaders reject
+    /// duplicate paths, blank names, empty paths and multiple knowledge markers
+    /// with [`io::ErrorKind::InvalidData`].
     ///
     /// # Errors
     ///
     /// Returns file access or TOML decoding errors.
-    /// TOML errors include the file path and the parser's diagnostic.
+    /// TOML errors include the file path and line when available. Input values are omitted.
     ///
     /// # Examples
     ///
@@ -105,20 +111,75 @@ impl DocxiomConfig {
             }
             Err(error) => return Err(file_error("read configuration file", path, error)),
         };
-        let mut config: Self = toml::from_str(&contents).map_err(|error| {
+        Self::parse_config(path, &contents)
+    }
+
+    /// Read an existing configuration without creating files during a scan.
+    ///
+    /// # Errors
+    /// Returns an error for missing, unreadable or malformed configuration.
+    pub fn read_existing(path: &Path) -> io::Result<Self> {
+        let contents =
+            fs::read_to_string(path).map_err(|e| file_error("read configuration file", path, e))?;
+        Self::parse_config(path, &contents)
+    }
+
+    fn parse_config(path: &Path, contents: &str) -> io::Result<Self> {
+        let mut config: Self = toml::from_str(contents).map_err(|error| {
+            // The default TOML diagnostic can quote secrets from the input.
+            let location = error.span().and_then(|span| contents.get(..span.start))
+                .map(|before| format!(" at line {}", before.bytes().filter(|&b| b == b'\n').count() + 1))
+                .unwrap_or_default();
             io::Error::new(io::ErrorKind::InvalidData, format!(
-                "configuration file '{}' has invalid TOML or incompatible configuration values:\n{error}", path.display()
+                "configuration file '{}' has invalid TOML or incompatible configuration values{location}. Check syntax and field types.", path.display()
             ))
         })?;
         config.config_path = path.to_owned();
-        config.refresh_knowledge_database();
-        config.git_repositories.retain(|repo| !repo.knowledge_base);
         config.validate()?;
+        if let Some(index) = config
+            .git_repositories
+            .iter()
+            .position(|r| r.knowledge_base)
+        {
+            let knowledge = config.git_repositories.remove(index);
+            config.git_knowledge_database = Some(knowledge.path);
+            config.knowledge_name = Some(knowledge.name);
+        }
         Ok(config)
     }
 
-    /// Placeholder for future validation of the complete configuration.
+    /// Check the full list in its on-disk form before separating or writing roles.
     fn validate(&self) -> io::Result<()> {
+        if let Some(agent) = &self.agent {
+            agent.validate()?;
+        }
+        let invalid = |reason: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid configuration '{}': {reason}",
+                    self.config_path.display()
+                ),
+            )
+        };
+        let mut paths = HashSet::new();
+        let mut marked = false;
+        for repo in &self.git_repositories {
+            if repo.knowledge_base && marked {
+                return Err(invalid(
+                    "multiple knowledge bases. Keep knowledge_base = true on only one repository",
+                ));
+            }
+            marked |= repo.knowledge_base;
+            if repo.name.trim().is_empty() || repo.path.as_os_str().is_empty() {
+                return Err(invalid("each repository needs a non-empty name and path"));
+            }
+            if !paths.insert(&repo.path) {
+                return Err(invalid(
+                    "duplicate repository path. Keep one entry per repository",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -144,11 +205,7 @@ impl DocxiomConfig {
                 "repository already registered",
             ));
         }
-        let name = root
-            .file_name()
-            .unwrap_or(root.as_os_str())
-            .to_string_lossy()
-            .into_owned();
+        let name = repository_name(&root)?;
         self.update_and_save(move |config| {
             config.git_repositories.push(Repository {
                 name,
@@ -183,31 +240,30 @@ impl DocxiomConfig {
             return Ok(false);
         }
         let previous = self.git_knowledge_database.clone();
-        let registered = self.git_repositories.iter().any(|repo| repo.path == root);
+        let position = self
+            .git_repositories
+            .iter()
+            .position(|repo| repo.path == root);
         let selected = root.clone();
+        let selected_name = repository_name(&root)?;
+        let old = self.knowledge_entry()?;
         self.update_and_save(move |config| {
-            config.git_repositories.retain(|repo| repo.path != root);
-            if let Some(old_root) = config.git_knowledge_database.replace(root) {
-                let name = old_root
-                    .file_name()
-                    .unwrap_or(old_root.as_os_str())
-                    .to_string_lossy()
-                    .into_owned();
-                config.git_repositories.push(Repository {
-                    name,
-                    path: old_root,
-                    knowledge_base: false,
-                });
+            config.knowledge_name = Some(match position {
+                Some(index) => config.git_repositories.remove(index).name,
+                None => selected_name,
+            });
+            config.git_knowledge_database = Some(root);
+            if let Some(mut old) = old {
+                old.knowledge_base = false;
+                config.git_repositories.push(old);
             }
         })?;
-        if registered {
-            if let Some(previous) = previous {
-                tracing::warn!(
-                    "Knowledge database changed from '{}' to registered repository '{}'; the previous repository is no longer the knowledge base.",
-                    previous.display(),
-                    selected.display()
-                );
-            }
+        if let (Some(_), Some(previous)) = (position, previous) {
+            tracing::warn!(
+                "Knowledge database changed from '{}' to registered repository '{}'; the previous repository is no longer the knowledge base.",
+                previous.display(),
+                selected.display()
+            );
         }
         Ok(true)
     }
@@ -223,13 +279,19 @@ impl DocxiomConfig {
         Ok(())
     }
 
-    /// Extract the first knowledge marker from the on-disk representation.
-    fn refresh_knowledge_database(&mut self) {
-        self.git_knowledge_database = self
-            .git_repositories
-            .iter()
-            .find(|repo| repo.knowledge_base)
-            .map(|repo| repo.path.clone());
+    fn knowledge_entry(&self) -> io::Result<Option<Repository>> {
+        let Some(path) = &self.git_knowledge_database else {
+            return Ok(None);
+        };
+        let name = match &self.knowledge_name {
+            Some(name) => name.clone(),
+            None => repository_name(path)?,
+        };
+        Ok(Some(Repository {
+            name,
+            path: path.clone(),
+            knowledge_base: true,
+        }))
     }
 
     /// Serialize memory to TOML and replace the configuration atomically.
@@ -237,29 +299,29 @@ impl DocxiomConfig {
     /// A temporary file in the same directory is flushed before renaming.
     /// Serialization preserves values, but does not preserve TOML comments.
     /// The destination is the path supplied to [`Self::load_config`]. This
-    /// method does not validate public fields or restore caller-made edits.
+    /// method validates repository entries but cannot restore caller-made edits.
     /// The temporary name uses the `.toml.tmp` extension; an existing temporary
     /// file causes an error rather than being overwritten. Directory metadata
     /// is not synced, so power-loss durability is not guaranteed.
     ///
     /// # Errors
     ///
-    /// Returns serialization, temporary-file creation, write, sync, or rename
+    /// Returns validation, serialization, temporary-file creation, write, sync, or rename
     /// errors. A failed replacement leaves the original file untouched.
+    /// If removing our temporary file also fails, the diagnostic includes both
+    /// failures and the error kind reflects the original operation.
     pub fn save(&self) -> io::Result<()> {
-        let mut stored = self.clone();
-        if let Some(path) = &self.git_knowledge_database {
-            let name = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned();
-            stored.git_repositories.push(Repository {
-                name,
-                path: path.clone(),
-                knowledge_base: true,
-            });
+        if self.git_repositories.iter().any(|repo| repo.knowledge_base) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "code sources cannot have knowledge_base = true",
+            ));
         }
+        let mut stored = self.clone();
+        if let Some(entry) = self.knowledge_entry()? {
+            stored.git_repositories.push(entry);
+        }
+        stored.validate()?;
         let contents = toml::to_string_pretty(&stored).map_err(|error| {
             io::Error::other(format!(
                 "could not serialize configuration for '{}': {error}",
@@ -287,19 +349,29 @@ impl DocxiomConfig {
             fs::rename(&temporary, &self.config_path)
                 .map_err(|error| file_error("replace configuration file", &self.config_path, error))
         })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        result.map_err(|primary| match fs::remove_file(&temporary) {
+            Ok(()) => primary,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => primary,
+            Err(cleanup) => crate::failure::with_secondary(
+                primary,
+                format!("could not remove temporary configuration file {temporary:?}"),
+                cleanup,
+            ),
+        })
     }
+}
+
+fn repository_name(root: &Path) -> io::Result<String> {
+    root.file_name()
+        .unwrap_or(root.as_os_str())
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "repository name must be UTF-8"))
 }
 
 /// Attach the operation and target path while preserving the OS error kind.
 fn file_error(operation: &str, path: &Path, error: io::Error) -> io::Error {
-    io::Error::new(
-        error.kind(),
-        format!("could not {operation} '{}': {error}", path.display()),
-    )
+    crate::failure::with_context(error, format!("could not {operation} '{}'", path.display()))
 }
 
 /// A local Git root; the knowledge base uses the same representation.

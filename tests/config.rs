@@ -137,7 +137,84 @@ fn failed_save_restores_memory_and_preserves_disk() {
     let before = fs::read(fixture.config_path()).unwrap();
     fs::write(fixture.config_path().with_extension("toml.tmp"), "occupied").unwrap();
     assert!(config.set_database(repository).is_err());
+    assert_eq!(
+        fs::read_to_string(fixture.config_path().with_extension("toml.tmp")).unwrap(),
+        "occupied"
+    );
     assert!(config.git_repositories.is_empty());
     assert!(config.git_knowledge_database.is_none());
     assert_eq!(fs::read(fixture.config_path()).unwrap(), before);
+}
+
+#[test]
+fn ambiguous_knowledge_roles_block_all_commands_before_mutation() {
+    let f = Fixture::new();
+    let repo = f.repository("new");
+    f.repository("first");
+    f.repository("second");
+    let raw = "[[repositories]]\nname='one'\npath='first'\nknowledge_base=true\n[[repositories]]\nname='two'\npath='second'\nknowledge_base=true\n";
+    fs::create_dir(f.0.join(".docxiom")).unwrap();
+    fs::write(f.config_path(), raw).unwrap();
+    for command in ["add", "set", "list", "scan"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_DocXiom"));
+        cmd.current_dir(&f.0).arg(command);
+        if matches!(command, "add" | "set") {
+            cmd.arg(&repo);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{command}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("knowledge_base"));
+        assert_eq!(fs::read_to_string(f.config_path()).unwrap(), raw);
+        assert!(!f.config_path().with_extension("toml.tmp").exists());
+    }
+}
+
+#[test]
+fn invalid_entries_are_rejected_on_load_and_save() {
+    let f = Fixture::new();
+    let source = "[[repositories]]\nname='one'\npath='code'\n";
+    for invalid in [
+        "name=' '\npath='x'",
+        "name='two'\npath=''",
+        "name='two'\npath='code'\nknowledge_base=true",
+    ] {
+        let error = f
+            .load(&format!("{source}[[repositories]]\n{invalid}"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+    let mut config = f.load(source).unwrap();
+    config.git_repositories[0].knowledge_base = true;
+    assert_eq!(
+        config.save().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read_to_string(f.config_path()).unwrap(), source);
+}
+
+#[test]
+fn failed_replacement_removes_own_temporary_file() {
+    let f = Fixture::new();
+    let mut config = f.load("").unwrap();
+    fs::remove_file(f.config_path()).unwrap();
+    fs::create_dir(f.config_path()).unwrap();
+    let error = config.add_repository(f.repository("new")).unwrap_err();
+    assert!(error.to_string().contains("replace configuration"));
+    assert!(config.git_repositories.is_empty());
+    assert!(!f.config_path().with_extension("toml.tmp").exists());
+    assert!(f.config_path().is_dir());
+}
+
+#[test]
+fn switching_roles_preserves_custom_names() {
+    let f = Fixture::new();
+    let first = f.repository("first");
+    let second = f.repository("second");
+    let mut config = f.load(&format!("[[repositories]]\nname='notes'\npath={first:?}\nknowledge_base=true\n[[repositories]]\nname='app'\npath={second:?}\n")).unwrap();
+    config.set_database(&second).unwrap();
+    let mut reloaded = DocxiomConfig::read_existing(&f.config_path()).unwrap();
+    assert_eq!(reloaded.git_repositories[0].name, "notes");
+    reloaded.set_database(first).unwrap();
+    assert_eq!(reloaded.git_repositories[0].name, "app");
 }

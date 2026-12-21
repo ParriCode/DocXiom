@@ -1,5 +1,80 @@
 //! Committed history and tree comparisons.
 use super::command::{execute_git, git_text};
+
+/// Read regular Markdown blobs from a pinned tree, never following symlinks.
+pub(crate) fn markdown_blobs(path: &Path, tip: &str) -> io::Result<Vec<(PathBuf, String)>> {
+    let tree = execute_git(path, &["ls-tree", "-rz", "--full-tree", tip])?;
+    let mut notes = Vec::new();
+    for entry in tree
+        .split(|b| *b == 0)
+        .filter(|e| e.starts_with(b"100") && e.ends_with(b".md"))
+    {
+        let entry = std::str::from_utf8(entry).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Markdown path is not valid UTF-8",
+            )
+        })?;
+        let (header, name) = entry
+            .split_once('\t')
+            .ok_or_else(|| io::Error::other("invalid Git tree entry"))?;
+        let id = header
+            .split_whitespace()
+            .last()
+            .ok_or_else(|| io::Error::other("missing blob ID"))?;
+        let bytes = execute_git(path, &["cat-file", "blob", id])?;
+        notes.push((
+            PathBuf::from(name),
+            String::from_utf8(bytes).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Markdown {name:?} is not valid UTF-8 at byte {}",
+                        e.utf8_error().valid_up_to()
+                    ),
+                )
+            })?,
+        ));
+    }
+    Ok(notes)
+}
+
+/// Use matching diff options for the path list and patch, including root commits.
+pub(crate) fn scan_diff(
+    path: &Path,
+    tip: &str,
+    since: Option<&str>,
+) -> io::Result<(Option<String>, Vec<PathBuf>, Vec<u8>)> {
+    let base = if let Some(rev) = since {
+        Some(commit_id(path, rev)?)
+    } else {
+        git_text(path, &["rev-list", "--parents", "-1", tip, "--"])?
+            .split_whitespace()
+            .nth(1)
+            .map(str::to_owned)
+    };
+    let mut args = vec![
+        "diff-tree",
+        "--root",
+        "--no-commit-id",
+        "-r",
+        "--no-renames",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+    ];
+    if let Some(id) = &base {
+        args.push(id);
+    }
+    args.push(tip);
+    let mut names = args.clone();
+    names.extend(["--name-only", "-z", "--"]);
+    let files = paths(&execute_git(path, &names)?)?;
+    args.extend(["--patch", "--unified=0", "--"]);
+    let patch = execute_git(path, &args)?;
+    Ok((base, files, patch))
+}
 use std::{
     io,
     path::{Path, PathBuf},
