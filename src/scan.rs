@@ -1,11 +1,31 @@
-//! Trace the intended call order without loading configuration or performing work.
-//! The integration trace illustrates the path where an update resolves all issues.
-
+//! Read-only scan and warning-only integration previews.
+use docxiom::{analysis, config::DocxiomConfig};
+use std::{ffi::OsString, io, path::Path};
 use tracing::warn;
 
-/// Compare documentation with committed source revisions without writes or agent calls.
-pub(super) fn scan() {
-    warn!("scan is not implemented yet");
+/// Produce one TOON payload without initializing a missing configuration.
+pub(super) fn scan(args: &[OsString]) -> io::Result<String> {
+    let since = match args {
+        [] => None,
+        [flag, revision] if flag == "--since" => Some(revision.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--since requires a UTF-8 revision",
+            )
+        })?),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage: scan [--since REV]",
+            ));
+        }
+    };
+    let config = DocxiomConfig::read_existing(Path::new(".docxiom/config.toml"))?;
+    analysis::scan(&config, since)
+}
+
+fn preview_scan() {
+    warn!("scan skipped in workflow preview");
     inspect_knowledge_base();
     inspect_sources();
     detect_discrepancies();
@@ -38,10 +58,10 @@ pub(super) fn integrate() {
     warn!("git::create_branch skipped in workflow preview");
     warn!("git::create_worktree skipped in workflow preview");
     warn!("git::repository_status skipped in workflow preview");
-    scan();
+    preview_scan();
     update_documentation();
     warn!("git::commit_changes skipped in workflow preview");
-    scan();
+    preview_scan();
     warn!("git::recheck_revisions skipped in workflow preview");
     warn!("git::merge_into_integrate skipped in workflow preview");
 }
