@@ -17,7 +17,7 @@ for selecting user branches for automatic integration is still open.
 
 ## Planned integration flow
 
-The CLI traces one example cycle. The [write API](../src/git/write.rs)
+The `integrate` CLI preview traces one example cycle. The [write API](../src/git/write.rs)
 is available separately for callers that manage an isolated agent worktree.
 
 ```mermaid
@@ -48,6 +48,42 @@ flowchart TD
     U -->|Yes| L
     U -->|No| Q
 ```
+
+## Failure handling before integration
+
+The [configuration loader](../src/config.rs), [scan](../src/analysis.rs) and
+[Git helpers](../src/git/mod.rs) already enforce these checks. Apply the
+[error handling guide](error-handling.md) when wiring them into `integrate`.
+
+### Validate the complete configuration first
+
+Check every `[[repositories]]` entry before moving the knowledge repository
+out of the source list. Otherwise a second marked entry can disappear on
+the next save. Reject multiple `knowledge_base = true` entries, repeated
+paths, blank names and empty paths. Loading compares paths as Rust paths
+without visiting the filesystem. Symlinks and relative aliases may still
+refer to the same checkout.
+
+An empty configuration is valid during setup. A scan needs one knowledge
+repository and at least one source. If two repositories are marked, edit
+`.docxiom/config.toml` and keep the marker on the intended base only.
+Keep both entries. Verify the roles with `list` before retrying. The
+[configuration tests](../tests/config.rs) check that `add`, `set`, `list`
+and `scan` reject ambiguous input without changing the file.
+
+### Inspect the remaining state before retrying
+
+| Failure | Expected behavior and recovery |
+| --- | --- |
+| Configuration replacement fails | `add` and `set` restore memory. Check the original file and any reported `.toml.tmp`. A cleanup failure accompanies the original error. Never remove a pre-existing temporary file automatically. |
+| Git cannot inspect a selected file | Only `NotFound` permits checking for a tracked deletion. Preserve permission and other I/O errors. Resolve access before staging. |
+| Worktree checkout or registration fails | Run `git worktree list` in the knowledge repository and inspect the destination. A checkout can exist without its agent marker. Leave it for review and verify ownership before reuse or removal. |
+| Git returns an unexpected status | Report the operation and status even with empty stderr. Only interpret a negative answer where the command defines it, such as exit 1 for `merge-base --is-ancestor`. |
+| A Markdown blob, evidence path or text patch contains invalid UTF-8 | Stop the scan with `InvalidData`. Check the committed input before retrying. Replacement characters could change a search term or conflate two filenames. |
+
+Use the [Git write tests](../tests/git_write.rs) and
+[scan tests](../tests/analysis.rs) to check these boundaries. A failed
+scan must never authorize publication or advance a source revision.
 
 ## Write contracts
 
