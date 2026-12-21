@@ -20,33 +20,50 @@ pub struct KnowledgeBase {
 /// Evidence for one changed source line. Removed lines use the old numbering.
 #[derive(Serialize)]
 pub struct Change {
-    file: usize,
-    op: char,
-    line: usize,
-    text: String,
+    /// One-based file index.
+    pub file: usize,
+    /// Added or removed line marker.
+    pub op: char,
+    /// Line in the corresponding revision.
+    pub line: usize,
+    /// Bounded source excerpt.
+    pub text: String,
 }
 
 /// Ranked note with distinct term hits and direct graph neighbors.
 #[derive(Serialize)]
 pub struct DocumentMatch {
-    document: String,
-    weight: usize,
-    references: String,
-    via: String,
+    /// Relative Markdown path.
+    pub document: String,
+    /// Relevance score.
+    pub weight: usize,
+    /// Term and line pairs.
+    pub references: String,
+    /// Direct matches linking this note.
+    pub via: String,
 }
 
 /// A compact, deterministic comparison of one project's committed revisions.
 #[derive(Serialize)]
 pub struct AnalysisReport {
-    repository: String,
-    branch: Option<String>,
-    base: Option<String>,
-    tip: String,
-    files: Vec<PathBuf>,
-    changes: Vec<Change>,
-    omitted_lines: usize,
-    documents: Vec<DocumentMatch>,
-    omitted_documents: usize,
+    /// Configured source name.
+    pub repository: String,
+    /// Current branch, if attached.
+    pub branch: Option<String>,
+    /// Comparison commit, absent for an initial commit.
+    pub base: Option<String>,
+    /// Analyzed commit.
+    pub tip: String,
+    /// Changed relative paths.
+    pub files: Vec<PathBuf>,
+    /// Selected changed lines.
+    pub changes: Vec<Change>,
+    /// Number of additional lines.
+    pub omitted_lines: usize,
+    /// Ranked related notes.
+    pub documents: Vec<DocumentMatch>,
+    /// Number of additional notes.
+    pub omitted_documents: usize,
 }
 
 fn head(root: &Path) -> io::Result<String> {
@@ -335,10 +352,13 @@ pub fn build_report(
     })
 }
 
+/// Committed evidence for all configured sources.
 #[derive(Serialize)]
-struct Context {
-    knowledge_commit: String,
-    sources: Vec<AnalysisReport>,
+pub struct ScanReport {
+    /// Pinned knowledge base revision.
+    pub knowledge_commit: String,
+    /// Reports in configuration order.
+    pub sources: Vec<AnalysisReport>,
 }
 
 /// Encode ranked evidence as a single TOON payload without calling an agent.
@@ -347,6 +367,18 @@ struct Context {
 /// Returns an error for incomplete configuration, unreadable snapshots or
 /// a serialization failure. No partial payload is returned.
 pub fn scan(config: &DocxiomConfig, since: Option<&str>) -> io::Result<String> {
+    serde_toon::to_string(&report(config, since)?).map_err(io::Error::other)
+}
+
+/// Collect structured evidence for display without serializing it.
+///
+/// # Errors
+/// Returns configuration or snapshot errors as described in [`scan`].
+pub fn report(config: &DocxiomConfig, since: Option<&str>) -> io::Result<ScanReport> {
+    prepare(config, since).map(|(_, report)| report)
+}
+
+fn prepare(config: &DocxiomConfig, since: Option<&str>) -> io::Result<(KnowledgeBase, ScanReport)> {
     let vault = config
         .git_knowledge_database
         .as_deref()
@@ -354,7 +386,6 @@ pub fn scan(config: &DocxiomConfig, since: Option<&str>) -> io::Result<String> {
     if config.git_repositories.is_empty() {
         return Err(io::Error::other("register a source with add <PATH>"));
     }
-    //load knledeg
     let knowledge =
         load_knowledge_base(vault).map_err(|e| with_context(e, "could not load knowledge base"))?;
     let sources = config
@@ -365,9 +396,81 @@ pub fn scan(config: &DocxiomConfig, since: Option<&str>) -> io::Result<String> {
                 .map_err(|e| with_context(e, format!("could not analyze source {:?}", repo.name)))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    serde_toon::to_string(&Context {
-        knowledge_commit: knowledge.tip,
+    let context = ScanReport {
+        knowledge_commit: knowledge.tip.clone(),
         sources,
-    })
-    .map_err(io::Error::other)
+    };
+    Ok((knowledge, context))
+}
+
+/// Review one scan with the configured Unix script. Skip unchanged sources
+/// collectively when the comparison contains no changed files.
+///
+/// The script receives TOON and temporary copies of ranked notes from the
+/// same committed snapshot. Only invoke scripts trusted by the user.
+///
+/// # Errors
+/// Propagates scan, workspace, serialization and agent failures.
+#[cfg(unix)]
+pub fn review(config: &DocxiomConfig, since: Option<&str>) -> io::Result<String> {
+    use std::fs;
+    let settings = config
+        .agent
+        .as_ref()
+        .filter(|a| !a.script.as_os_str().is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "configure a script with agent script <PATH> before scan --agent",
+            )
+        })?;
+    let (knowledge, context) = prepare(config, since)?;
+    if context.sources.iter().all(|source| source.files.is_empty()) {
+        return Ok("No committed changes to review.".into());
+    }
+    let toon = serde_toon::to_string(&context).map_err(io::Error::other)?;
+    let selected: BTreeSet<_> = context
+        .sources
+        .iter()
+        .flat_map(|source| &source.documents)
+        .map(|note| Path::new(&note.document))
+        .collect();
+    let workspace =
+        tempfile::tempdir().map_err(|e| with_context(e, "cannot create review workspace"))?;
+    let result = (|| {
+        // Generated names keep repository paths and AGENTS.md out of policy discovery.
+        let mut index = BTreeMap::new();
+        for note in &knowledge.records {
+            if selected.contains(note.path.as_path()) {
+                let name = format!("note-{}.md", index.len() + 1);
+                let text = note
+                    .raw_content
+                    .as_deref()
+                    .ok_or_else(|| io::Error::other("missing committed note text"))?;
+                fs::write(workspace.path().join(&name), text)
+                    .map_err(|e| with_context(e, "cannot prepare review note"))?;
+                index.insert(name, &note.path);
+            }
+        }
+        let mapping = serde_toon::to_string(&index).map_err(io::Error::other)?;
+        fs::write(workspace.path().join("index.toon"), mapping)
+            .map_err(|e| with_context(e, "cannot prepare review index"))?;
+        let response = crate::agent::execute(settings, workspace.path(), &toon)?;
+        if response.output.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "agent returned an empty review",
+            ));
+        }
+        Ok(response.output)
+    })();
+    match (result, workspace.close()) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(e)) => Err(with_context(e, "cannot remove review workspace")),
+        (Err(e), Err(cleanup)) => Err(crate::failure::with_secondary(
+            e,
+            "cannot remove review workspace",
+            cleanup,
+        )),
+    }
 }

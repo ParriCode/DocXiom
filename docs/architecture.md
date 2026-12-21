@@ -14,8 +14,10 @@ DocXiom/
 │   ├── error-handling.md         Recovery and diagnostic conventions
 │   ├── git-integration.md        Worktrees, branches and loop prevention
 │   └── documentation-guidelines.md  Rust documentation conventions
+├── resources/AGENTS.md           Bundled documentation review instructions
 ├── src/                          Rust library and CLI
 │   ├── main.rs                   Command dispatch and console output
+│   ├── console.rs                Terminal formatting and color selection
 │   ├── lib.rs                    Public library modules
 │   ├── analysis.rs               Ranked Git and Markdown evidence in TOON
 │   ├── agent.rs                  External script execution on Unix
@@ -53,6 +55,14 @@ stores local Git roots in `.docxiom/config.toml`. `add` registers a source,
 See the [CLI examples](../README.md#current-cli) and
 [failure handling before integration](git-integration.md#failure-handling-before-integration).
 
+### CLI backlog
+
+- [ ] Support `add <PATH>...`. Validate all repositories before saving once.
+  Leave the registration list unchanged if any path fails validation.
+- [ ] Evaluate chaining commands in one invocation. Consider an explicit
+  separator so paths named `set` or `scan` remain unambiguous. For now,
+  use shell `&&` to stop on the first failure.
+
 ## Scan evidence
 
 Open the [interactive analysis demo](analysis-demo.html) in a browser to inspect
@@ -76,14 +86,27 @@ origins. Scores prioritize review and do not measure correctness.
 
 ## External agent
 
+`scan --agent` invokes [review](../src/analysis.rs) once if any source has
+changed files. The temporary workspace holds only ranked Markdown copies
+from the analyzed commit and an `index.toon` mapping generated filenames
+to original paths. Renaming prevents a selected `AGENTS.md` from becoming
+workspace policy. The [Codex adapter](../scripts/codex.sh) requests a read-only
+review and the CLI prints the response. Plain `scan` renders the structured
+report in terminals and emits TOON when piped. The presentation layer in
+[console.rs](../src/console.rs) leaves ranking and agent input unchanged.
+
 Call [agent::execute](../src/agent.rs) with the [agent settings](../README.md#external-agent-scripts),
 an isolated workspace and the TOON string. The library starts the executable
 directly in that directory with the caller's permissions and environment.
 Only use trusted settings. The caller must enforce isolation and review edits.
 
-- Read untrusted TOON from stdin through EOF. Read trusted policy separately
-  from the absolute path in `DOCXIOM_INSTRUCTIONS`. The script must pass both
-  to its provider. `DOCXIOM_WORKSPACE` identifies the working directory.
+- [agent.rs](../src/agent.rs) builds one prompt in memory. It reads the
+  [embedded policy](../resources/AGENTS.md) or a non-empty UTF-8 policy file,
+  adds review and workspace instructions, then appends the original TOON after
+  an explicit untrusted evidence marker. The marker is guidance for the model.
+- Adapters forward stdin unchanged to the provider. `DOCXIOM_WORKSPACE` identifies
+  the working directory. Scripts previously using `DOCXIOM_INSTRUCTIONS` must
+  remove that lookup and any prompt assembly.
 - Exit 0 with UTF-8 stdout up to 4 MiB. The caller receives the text and duration.
   On failure, return a nonzero exit code. `AgentFailure` keeps up to 8 KiB of
   stderr for inspection and omits the contents from diagnostics.

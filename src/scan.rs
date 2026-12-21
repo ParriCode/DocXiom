@@ -3,24 +3,69 @@ use docxiom::{analysis, config::DocxiomConfig};
 use std::{ffi::OsString, io, path::Path};
 use tracing::warn;
 
-/// Produce one TOON payload without initializing a missing configuration.
+/// Choose a terminal report or machine-readable output. Only --agent runs a script.
 pub(super) fn scan(args: &[OsString]) -> io::Result<String> {
-    let since = match args {
-        [] => None,
-        [flag, revision] if flag == "--since" => Some(revision.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--since requires a UTF-8 revision",
-            )
-        })?),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "usage: scan [--since REV]",
-            ));
+    let mut args = args.iter();
+    let mut format = None;
+    let mut since = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--since") if since.is_none() => {
+                since = Some(
+                    args.next()
+                        .and_then(|v| v.to_str())
+                        .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "--since requires a UTF-8 revision",
+                            )
+                        })?,
+                );
+            }
+            Some(mode @ ("--agent" | "--toon" | "--pretty")) if format.is_none() => {
+                format = Some(mode)
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "usage: scan [--since REV] [--pretty | --toon | --agent]",
+                ));
+            }
         }
-    };
+    }
     let config = DocxiomConfig::read_existing(Path::new(".docxiom/config.toml"))?;
+    if format == Some("--pretty") || (format.is_none() && crate::console::interactive()) {
+        return Ok(crate::console::report(&analysis::report(&config, since)?));
+    }
+    if format == Some("--agent") {
+        #[cfg(unix)]
+        {
+            if crate::console::interactive() {
+                tracing::info!("Preparing agent review…");
+            }
+            let response = analysis::review(&config, since)?;
+            return Ok(if crate::console::interactive() {
+                format!(
+                    "{}\n\n{}",
+                    crate::console::heading("Agent review"),
+                    response
+                        .trim_end()
+                        .lines()
+                        .map(crate::console::safe)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            } else {
+                response
+            });
+        }
+        #[cfg(not(unix))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "agent review requires Unix",
+        ));
+    }
     analysis::scan(&config, since)
 }
 

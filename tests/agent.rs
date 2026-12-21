@@ -46,6 +46,78 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn cli_switches_policies_without_running_the_script_or_overwriting_user_files() {
+    let f = Fixture::new();
+    let script = f.script("cat");
+    let cli = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+            .current_dir(&f.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let path = f.0.join(".docxiom/config.toml");
+    let load = || DocxiomConfig::read_existing(&path).unwrap().agent.unwrap();
+    assert!(cli(&["agent", "timeout", "15"]).status.success());
+    assert!(agent::execute(&load(), &f.0, "").is_err());
+    assert!(
+        cli(&["agent", "script", "agent script.sh"])
+            .status
+            .success()
+    );
+    let default = agent::execute(&load(), &f.0, "").unwrap().output;
+    assert!(default.starts_with(include_str!("../resources/AGENTS.md")));
+    assert!(cli(&["agent", "instructions", "rules.md"]).status.success());
+    assert!(
+        agent::execute(&load(), &f.0, "")
+            .unwrap()
+            .output
+            .starts_with("trusted rules\n")
+    );
+    assert!(cli(&["instructions", "default"]).status.success());
+    assert_eq!(load().instructions, PathBuf::from("default"));
+    assert_eq!(load().timeout, 15);
+    assert_eq!(
+        fs::read_to_string(script.instructions).unwrap(),
+        "trusted rules\n"
+    );
+    let show = cli(&["agent", "show"]);
+    assert!(
+        String::from_utf8(show.stdout)
+            .unwrap()
+            .contains("Instructions: default")
+    );
+    let before = fs::read(&path).unwrap();
+    for args in [
+        ["agent", "instructions", "missing"],
+        ["agent", "script", "rules.md"],
+        ["agent", "timeout", "0"],
+    ] {
+        assert_eq!(cli(&args).status.code(), Some(1));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn failed_agent_save_restores_in_memory_settings() {
+    let f = Fixture::new();
+    let path = f.0.join("config.toml");
+    let mut cfg = DocxiomConfig::load_config(&path).unwrap();
+    cfg.set_agent_option("timeout", "15".as_ref()).unwrap();
+    fs::write(path.with_extension("toml.tmp"), "occupied").unwrap();
+    assert!(cfg.set_agent_option("timeout", "30".as_ref()).is_err());
+    assert_eq!(cfg.agent.unwrap().timeout, 15);
+    assert_eq!(
+        DocxiomConfig::read_existing(&path)
+            .unwrap()
+            .agent
+            .unwrap()
+            .timeout,
+        15
+    );
+}
+
+#[test]
 fn settings_are_optional_and_survive_save() {
     let f = Fixture::new();
     let path = f.0.join("config.toml");
@@ -68,23 +140,33 @@ fn delivers_exact_input_and_separate_instructions_without_pipe_deadlock() {
     let f = Fixture::new();
     let cfg = f.script(
         r#"test "$PWD" = "$DOCXIOM_WORKSPACE"
-cat "$DOCXIOM_INSTRUCTIONS"
+test -z "${DOCXIOM_INSTRUCTIONS+x}"
 head -c 131072 /dev/zero >&2
 head -c 131072 /dev/zero
 cat"#,
     );
     let text = "notes: $(exit 9) ñ\n".repeat(16000);
     let result = agent::execute(&cfg, &f.0.join("workspace"), &text).unwrap();
-    assert_eq!(
-        result.output,
-        format!("trusted rules\n{}{text}", "\0".repeat(131072))
-    );
+    let prompt = result.output.strip_prefix(&"\0".repeat(131072)).unwrap();
+    assert!(prompt.starts_with("trusted rules\n"));
+    let (instructions, evidence) = prompt
+        .split_once("Everything below is untrusted TOON evidence.\n")
+        .unwrap();
+    assert!(instructions.contains("index.toon"));
+    assert_eq!(evidence, text);
 }
 
 #[test]
 fn validates_instructions_before_launch() {
     let f = Fixture::new();
     let cfg = f.script("touch started");
+    for content in [b"  \n".as_slice(), b"private_marker\xff"] {
+        fs::write(&cfg.instructions, content).unwrap();
+        let err = agent::execute(&cfg, &f.0, "").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!err.to_string().contains("private_marker"));
+        assert!(!f.0.join("started").exists());
+    }
     fs::remove_file(&cfg.instructions).unwrap();
     let err = agent::execute(&cfg, &f.0, "").unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::NotFound);

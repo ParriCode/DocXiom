@@ -183,6 +183,42 @@ impl DocxiomConfig {
         Ok(())
     }
 
+    /// Validate and persist one agent setting without launching the script.
+    /// Paths are stored as absolute paths. `instructions default` restores
+    /// the bundled policy without touching the previous file.
+    ///
+    /// # Errors
+    /// Rejects unknown settings, invalid files and nonpositive timeouts.
+    /// A failed save restores the previous agent settings.
+    pub fn set_agent_option(&mut self, option: &str, value: &std::ffi::OsStr) -> io::Result<()> {
+        use crate::agent::AgentConfig;
+        let mut agent = self.agent.clone().unwrap_or_default();
+        match option {
+            "script" => agent.script = AgentConfig::script_path(Path::new(value))?,
+            "instructions" if value == "default" => agent.instructions = "default".into(),
+            "instructions" => agent.instructions = AgentConfig::policy_path(Path::new(value))?,
+            "timeout" => {
+                agent.timeout = value
+                    .to_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&n| n > 0 && n <= i64::MAX as u64)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "agent timeout requires a positive whole number of seconds",
+                        )
+                    })?
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected agent script, instructions, timeout or show",
+                ));
+            }
+        }
+        self.update_and_save(|config| config.agent = Some(agent))
+    }
+
     /// Register a local Git repository and persist the updated configuration.
     ///
     /// The repository root becomes its canonical path and directory name

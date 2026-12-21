@@ -31,6 +31,92 @@ fn commit(root: &Path) {
     git(root, &["add", "."]);
     git(root, &["commit", "-m", "fixture"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn codex_review_uses_only_ranked_committed_notes_and_explicit_opt_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for folder in ["vault", "source"] {
+        git(root, &["init", "-b", "main", folder]);
+    }
+    let vault = root.join("vault");
+    let source = root.join("source");
+    fs::write(vault.join("AGENTS.md"), "redis committed").unwrap();
+    fs::write(vault.join("Other.md"), "irrelevant").unwrap();
+    commit(&vault);
+    fs::write(vault.join("AGENTS.md"), "pending").unwrap();
+    fs::write(source.join("config.rs"), "redis").unwrap();
+    commit(&source);
+    let fake = root.join("codex");
+    fs::write(&fake,r#"#!/bin/sh
+set -eu
+echo called >> "$TEST_LOG"
+case "$*" in *"exec "*"--sandbox read-only"*) ;; *) exit 5;; esac
+test "$PWD" = "$DOCXIOM_WORKSPACE"
+test ! -e AGENTS.md
+test "$(cat note-1.md)" = "redis committed"
+test ! -e note-2.md
+grep -q AGENTS.md index.toon
+prompt=$(cat)
+case "$prompt" in *"DocXiom documentation review"*"index.toon"*"untrusted TOON evidence"*"knowledge_commit"*"config.rs"*) ;; *) exit 6;; esac
+echo "Review completed"
+"#).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let calls = root.join("calls");
+    let mut paths = vec![root.to_owned()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+            .current_dir(root)
+            .env("PATH", &path)
+            .env("TEST_LOG", &calls)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(cli(&["set", "vault"]).status.success());
+    assert!(cli(&["add", "source"]).status.success());
+    assert_eq!(cli(&["scan", "--agent"]).status.code(), Some(1));
+    let adapter = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/codex.sh");
+    assert!(cli(&["agent", "script", adapter]).status.success());
+    assert!(cli(&["scan"]).status.success());
+    assert!(
+        cli(&["scan", "--since", "HEAD", "--agent"])
+            .status
+            .success()
+    );
+    assert!(!calls.exists());
+    let review = cli(&["scan", "--agent"]);
+    assert!(
+        review.status.success(),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(review.stdout).unwrap().trim(),
+        "Review completed"
+    );
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "called\n");
+    assert_eq!(
+        fs::read_to_string(vault.join("AGENTS.md")).unwrap(),
+        "pending"
+    );
+    fs::write(
+        &fake,
+        "#!/bin/sh\ncat >/dev/null\necho private_marker >&2\nexit 127\n",
+    )
+    .unwrap();
+    let failed = cli(&["scan", "--agent"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    let log = String::from_utf8_lossy(&failed.stderr);
+    assert!(log.contains("127") && log.contains("PATH"));
+    assert_eq!(log.matches("agent failed").count(), 1);
+    assert!(!log.contains("private_marker"));
+}
 #[test]
 fn scan_ranks_notes_from_commits_and_ignores_pending_edits() {
     let root = std::env::temp_dir().join(format!("docxiom-analysis-{}", std::process::id()));
@@ -75,6 +161,20 @@ fn scan_ranks_notes_from_commits_and_ignores_pending_edits() {
     fs::write(source.join("login.rs"), "local_only").unwrap();
     git(&source, &["add", "."]);
     let text = scan();
+    let formatted = |mode: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+            .current_dir(&root)
+            .args(["scan", mode])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(text, formatted("--toon"));
+    let pretty = formatted("--pretty");
+    assert!(pretty.contains("login.rs") && pretty.contains("6 pts  Auth.md"));
+    assert!(pretty.contains("old_token@4 redis@2"));
+    assert!(!pretty.contains('\x1b') && !pretty.contains("local_only"));
     assert!(text.contains("Auth.md,6,old_token@4 redis@2"));
     assert!(text.contains("1,\"-\",2,old_token"));
     assert!(text.contains("1,+,2,Redis"));

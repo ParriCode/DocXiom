@@ -52,6 +52,7 @@ Only `integrate` and `run` are warning-only previews. A scan reports possible
 connections. It cannot certify documentation accuracy.
 
 - `scan` prints committed line changes and related Markdown notes without calling an agent.
+- `scan --agent` sends the evidence to the configured script and prints its review.
 - `integrate` will stop on any failure and reuse the same scan after agent edits.
   Git differences may remain even when documentation is correct.
 - `run` will repeat `integrate` at a configurable interval.
@@ -119,25 +120,60 @@ is compared with its first parent (empty tree for an initial commit).
 `--since REV` overrides the base for every source. The vault is read at HEAD.
 Only committed content is analyzed.
 
-Standard output is one TOON payload suitable for an agent's stdin. Review
+In a terminal, `scan` groups changes by file and ranks related notes.
+Pipes and redirections receive TOON automatically. Use `--toon` or `--pretty`
+to force either format. Set `NO_COLOR=1` to disable ANSI colors. Review
 excerpts before sharing them, since committed lines may include sensitive data.
 Keep agent instructions separate from the untrusted payload. See the
 [ranking rules](docs/architecture.md#scan-evidence) for limits and coordinates.
 
 ## External agent scripts
 
+For a read-only Codex review on Unix, install and sign in to Codex CLI.
+From this checkout, after registering a source and a knowledge repository, run
+
+```bash
+cargo run -- agent script ./scripts/codex.sh
+cargo run -- scan --agent
+cargo run -- scan --since HEAD~3 --agent
+```
+
+The [Codex adapter](scripts/codex.sh) requires Bash and uses the flags available
+in Codex CLI 0.179.0. It runs an ephemeral session with a read-only shell sandbox
+and ignores user configuration. Authentication still comes from Codex CLI.
+The model may receive committed changes and the contents of selected notes.
+Check the TOON with `scan --toon` first. Empty comparisons skip the agent.
+
+For custom adapters, forward stdin directly to the provider. Rust sends the
+complete prompt, including the selected policy, review instructions and TOON.
+Remove any previous `DOCXIOM_INSTRUCTIONS` lookup from existing scripts.
+
+Configure a trusted executable and inspect its settings with the CLI.
+
+```bash
+cargo run -- agent script ./scripts/codex.sh
+cargo run -- agent timeout 300
+cargo run -- agent instructions ./my-policy.md
+cargo run -- instructions default
+cargo run -- agent show
+```
+
+DocXiom uses its [bundled review policy](resources/AGENTS.md) when instructions
+are omitted or set to `default`. The shortcut `instructions default` means
+`agent instructions default`. It leaves custom files untouched. CLI setters
+store absolute paths and accept settings in any order.
+
 The Unix library API `docxiom::agent::execute` accepts an optional configuration
 section in `.docxiom/config.toml`. The CLI previews do not launch scripts.
 
 ```toml
 [agent]
-script = "./.docxiom/agent.sh"
-instructions = "./.docxiom/AGENTS.md"
+script = "./scripts/codex.sh"
+instructions = "default"
 timeout = 300
 ```
 
-Paths resolve from the launching directory. Supply a trusted executable and a
-separate documentation policy. The timeout defaults to 300 seconds.
+Relative paths in TOML resolve from the launching directory. The timeout defaults to 300 seconds.
 See the [script contract](docs/architecture.md#external-agent).
 
 ## License

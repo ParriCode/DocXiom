@@ -2,6 +2,7 @@
 //!
 //! Diagnostics use tracing on stderr; help and lists use stdout. Failed
 //! operations exit with code 1 and unknown top-level commands with code 2.
+mod console;
 mod scan;
 
 use docxiom::config;
@@ -20,6 +21,7 @@ fn main() -> ExitCode {
         .with_writer(io::stderr)
         .with_max_level(tracing::Level::INFO)
         .with_target(false)
+        .with_ansi(console::color_enabled(&io::stderr()))
         .without_time()
         .init();
 
@@ -46,6 +48,10 @@ fn dispatch() -> io::Result<ExitCode> {
         Some("integrate") => scan::integrate(),
         Some("run") => scan::run(),
         Some("list") => list_repositories()?,
+        Some("agent") => configure_agent(&args.collect::<Vec<_>>())?,
+        Some("instructions") => {
+            configure_agent(&std::iter::once(command).chain(args).collect::<Vec<_>>())?
+        }
         Some(action @ ("add" | "set")) => change_config(action, args.collect())?,
         other => {
             match other {
@@ -78,6 +84,9 @@ fn list_repositories() -> io::Result<()> {
     let config = shared_config()?
         .read()
         .map_err(|_| io::Error::other("configuration read lock poisoned"))?;
+    if console::interactive() {
+        return write_result(format_args!("{}", console::repositories(&config)));
+    }
     if let Some(path) = &config.git_knowledge_database {
         write_result(format_args!("- [knowledge base]: {}", path.display()))?;
     } else if config.git_repositories.is_empty() {
@@ -87,6 +96,51 @@ fn list_repositories() -> io::Result<()> {
         write_result(format_args!("- {}: {}", repo.name, repo.path.display()))?;
     }
     Ok(())
+}
+
+/// Inspect or update settings without invoking an agent.
+fn configure_agent(args: &[OsString]) -> io::Result<()> {
+    match args {
+        [show] if show == "show" => {
+            let settings = shared_config()?
+                .read()
+                .map_err(|_| io::Error::other("configuration read lock poisoned"))?
+                .agent
+                .clone()
+                .unwrap_or_default();
+            let script = if settings.script.as_os_str().is_empty() {
+                "not configured".to_owned()
+            } else {
+                settings.script.display().to_string()
+            };
+            if console::interactive() {
+                return write_result(format_args!(
+                    "{}\n  Script         {}\n  Instructions   {}\n  Timeout        {} s",
+                    console::heading("Agent settings"),
+                    console::safe(&script),
+                    console::safe(&settings.instructions.display().to_string()),
+                    settings.timeout
+                ));
+            }
+            write_result(format_args!(
+                "Script: {script}\nInstructions: {}\nTimeout: {} s",
+                settings.instructions.display(),
+                settings.timeout
+            ))
+        }
+        [option, value] => {
+            let mut config = shared_config()?
+                .write()
+                .map_err(|_| io::Error::other("configuration write lock poisoned"))?;
+            config.set_agent_option(option.to_str().unwrap_or_default(), value)?;
+            info!("Agent settings saved.");
+            Ok(())
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: agent show | agent script <PATH> | agent instructions <PATH|default> | agent timeout <SECONDS>",
+        )),
+    }
 }
 
 /// Hold the write lock throughout validation, mutation, and persistence.
@@ -111,19 +165,5 @@ fn change_config(action: &str, args: Vec<OsString>) -> io::Result<()> {
 
 /// Print supported commands without loading or creating configuration.
 fn print_help() -> io::Result<()> {
-    write_result(format_args!(
-        "DocXiom\n\n\
-        Usage:\n  DocXiom <COMMAND>\n\n\
-        Commands:\n\
-          add <PATH> Register a Git repository\n\
-          set <PATH> Set the knowledge repository\n\
-          scan [--since REV]  Print committed evidence as TOON\n\
-          list       List configured repositories\n\
-          help       Show this help message\n\n\
-        Options:\n\
-          -h, --help Show this help message\n\n\
-        Planned commands (warning only):\n\
-          integrate  Scan, update documentation, rescan, then merge if resolved\n\
-          run        Repeat integrate at a configurable interval"
-    ))
+    write_result(format_args!("{}", console::help()))
 }
