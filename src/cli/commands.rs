@@ -1,10 +1,9 @@
 //! Dispatch validated Clap commands and write user-facing results.
-use crate::{console, scan};
+use super::args::{AgentCommands, Cli, Commands};
+use super::console;
+use crate::scan;
+use crate::{DocXiomError, Result, config, error::CliError};
 use clap::CommandFactory;
-use docxiom::{
-    args::{AgentCommands, Cli, Commands},
-    config,
-};
 use std::{
     ffi::OsStr,
     io::{self, Write},
@@ -12,8 +11,42 @@ use std::{
 };
 use tracing::info;
 
+impl Cli {
+    /// Name the user action without including argument values.
+    pub fn failure_action(&self) -> &'static str {
+        match &self.command {
+            Some(Commands::Add { .. }) => "Could not add repository",
+            Some(Commands::Set { .. }) => "Could not select the knowledge base",
+            Some(Commands::List) => "Could not list repositories",
+            Some(Commands::Scan(args)) if args.agent => "Could not review the scan",
+            Some(Commands::Scan(_)) => "Could not complete the scan",
+            Some(Commands::Agent(AgentCommands::Show)) => "Could not show agent settings",
+            Some(Commands::Agent(AgentCommands::Script { .. })) => {
+                "Could not select the agent script"
+            }
+            Some(Commands::Agent(AgentCommands::Timeout { .. })) => {
+                "Could not set the agent timeout"
+            }
+            Some(Commands::Agent(AgentCommands::Instructions(_)) | Commands::Instructions(_)) => {
+                "Could not select agent instructions"
+            }
+            Some(Commands::Completions { .. }) => "Could not generate completions",
+            Some(Commands::Integrate) => "Could not preview integration",
+            Some(Commands::Run) => "Could not preview the schedule",
+            None => "Could not display command help",
+        }
+    }
+}
+
 /// Dispatch exactly one command per invocation.
-pub(super) fn execute(cli: Cli) -> io::Result<()> {
+///
+/// Configuration commands may create or update settings. An explicit agent
+/// review can launch the configured executable.
+///
+/// # Errors
+/// Propagates configuration, analysis, agent and output failures. Check the
+/// resulting state before retrying a command that may have written data.
+pub fn execute(cli: Cli) -> Result<()> {
     match cli.command {
         None => help(),
         Some(Commands::Add { path }) => {
@@ -29,8 +62,7 @@ pub(super) fn execute(cli: Cli) -> io::Result<()> {
         }
         Some(Commands::List) => list_repositories(),
         Some(Commands::Scan(args)) => {
-            let context = scan::scan(args)
-                .map_err(|e| io::Error::new(e.kind(), format!("scan failed: {e}")))?;
+            let context = scan::scan(args)?;
             write_result(format_args!("{context}"))
         }
         Some(Commands::Agent(action)) => configure_agent(action),
@@ -47,43 +79,41 @@ pub(super) fn execute(cli: Cli) -> io::Result<()> {
             // Generate in memory so stdout failures propagate through write_result.
             let mut output = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "DocXiom", &mut output);
-            let script = String::from_utf8(output)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let script = String::from_utf8(output).map_err(CliError::Completion)?;
             write_result(format_args!("{}", script.trim_end()))
         }
     }
 }
 
-pub(super) fn help() -> io::Result<()> {
+/// Write top-level help without loading configuration.
+///
+/// # Errors
+/// Returns an output error if stdout cannot accept the complete help text.
+pub fn help() -> Result<()> {
     let help = Cli::command().render_help();
     write_result(format_args!("{}", help.to_string().trim_end()))
 }
 
-fn config_writer() -> io::Result<RwLockWriteGuard<'static, config::DocxiomConfig>> {
-    shared_config()?
-        .write()
-        .map_err(|_| io::Error::other("configuration write lock poisoned"))
+fn config_writer() -> Result<RwLockWriteGuard<'static, config::DocxiomConfig>> {
+    Ok(shared_config()?.write().map_err(|_| CliError::Lock)?)
 }
 
 /// Propagate stream failures even when a downstream consumer closes early.
-pub(super) fn write_result(result: std::fmt::Arguments<'_>) -> io::Result<()> {
-    writeln!(io::stdout().lock(), "{result}").map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("could not write to stdout: {e}. Output may be incomplete."),
-        )
-    })
+///
+/// # Errors
+/// Returns [`CliError::Output`] on a failed write, possibly after partial output.
+pub fn write_result(result: std::fmt::Arguments<'_>) -> Result<()> {
+    writeln!(io::stdout().lock(), "{result}").map_err(CliError::Output)?;
+    Ok(())
 }
 
-fn shared_config() -> io::Result<&'static std::sync::RwLock<config::DocxiomConfig>> {
-    config::DocxiomConfig::instance().map_err(|e| io::Error::new(e.kind(), e))
+fn shared_config() -> Result<&'static std::sync::RwLock<config::DocxiomConfig>> {
+    config::DocxiomConfig::instance().map_err(DocXiomError::Cached)
 }
 
 /// Print registered roots, highlighting the knowledge repository.
-fn list_repositories() -> io::Result<()> {
-    let config = shared_config()?
-        .read()
-        .map_err(|_| io::Error::other("configuration read lock poisoned"))?;
+fn list_repositories() -> Result<()> {
+    let config = shared_config()?.read().map_err(|_| CliError::Lock)?;
     if console::interactive() {
         return write_result(format_args!("{}", console::repositories(&config)));
     }
@@ -99,12 +129,12 @@ fn list_repositories() -> io::Result<()> {
 }
 
 /// Inspect or update settings without invoking an agent.
-fn configure_agent(action: AgentCommands) -> io::Result<()> {
+fn configure_agent(action: AgentCommands) -> Result<()> {
     match action {
         AgentCommands::Show => {
             let settings = shared_config()?
                 .read()
-                .map_err(|_| io::Error::other("configuration read lock poisoned"))?
+                .map_err(|_| CliError::Lock)?
                 .agent
                 .clone()
                 .unwrap_or_default();
@@ -136,7 +166,7 @@ fn configure_agent(action: AgentCommands) -> io::Result<()> {
     }
 }
 
-fn save_option(option: &str, value: &OsStr) -> io::Result<()> {
+fn save_option(option: &str, value: &OsStr) -> Result<()> {
     config_writer()?.set_agent_option(option, value)?;
     info!("Agent settings saved.");
     Ok(())

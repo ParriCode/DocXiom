@@ -7,7 +7,11 @@ use super::{
     diff::{commit_id, paths},
     repository_root, repository_status,
 };
-use crate::failure::{with_context, with_secondary};
+use crate::error::{with_context, with_secondary};
+use crate::{
+    Result,
+    error::{DocXiomError, GitError},
+};
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
@@ -15,10 +19,10 @@ use std::{
 
 const TARGET: &str = "refs/heads/integrate";
 
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+fn invalid(message: &'static str) -> DocXiomError {
+    GitError::InvalidInput(message).into()
 }
-fn branch_ref(name: &str) -> io::Result<String> {
+fn branch_ref(name: &str) -> Result<String> {
     if name.starts_with('-') || name == "HEAD" {
         return Err(invalid("invalid local branch name"));
     }
@@ -31,24 +35,21 @@ fn branch_ref(name: &str) -> io::Result<String> {
 /// # Errors
 /// Invalid names, unresolved bases and Git failures are errors. An existing
 /// branch returns [`io::ErrorKind::AlreadyExists`] and is never reset.
-pub fn create_branch(repository: &Path, branch: &str, base: &str) -> io::Result<String> {
+pub fn create_branch(repository: &Path, branch: &str, base: &str) -> Result<String> {
     let reference = branch_ref(branch)?;
     execute_git(repository, &["check-ref-format", &reference])?;
     if super::list_branches(repository)?
         .iter()
         .any(|b| b == branch)
     {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("branch '{branch}' already exists"),
-        ));
+        return Err(GitError::BranchExists(branch.into()).into());
     }
     let id = commit_id(repository, base)?;
     execute_git(repository, &["branch", "--no-track", branch, &id])?;
     Ok(id)
 }
 
-fn marker(root: &Path) -> io::Result<PathBuf> {
+fn marker(root: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(git_text(root, &["rev-parse", "--absolute-git-dir"])?).join("docxiom-agent"))
 }
 
@@ -61,26 +62,20 @@ fn marker(root: &Path) -> io::Result<PathBuf> {
 /// A missing local branch returns [`io::ErrorKind::NotFound`]. If registration
 /// fails after checkout, the worktree remains for inspection. Check the
 /// destination and `git worktree list` before retrying.
-pub fn create_worktree(repository: &Path, destination: &Path, branch: &str) -> io::Result<PathBuf> {
+pub fn create_worktree(repository: &Path, destination: &Path, branch: &str) -> Result<PathBuf> {
     let reference = branch_ref(branch)?;
     execute_git(repository, &["check-ref-format", &reference])?;
     let out = invoke(repository, &["show-ref", "--verify", "--quiet", &reference])?;
     match out.status.code() {
         Some(0) => {}
         Some(1) => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "worktree branch does not exist (git show-ref exited with status 1)",
-            ));
+            return Err(GitError::MissingBranch.into());
         }
         _ => return Err(git_failure(repository, "show-ref", &out)),
     }
     let dest = std::path::absolute(destination)?;
     if dest.try_exists()? {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "worktree destination already exists",
-        ));
+        return Err(GitError::DestinationExists.into());
     }
     let name = dest
         .to_str()
@@ -94,7 +89,7 @@ pub fn create_worktree(repository: &Path, destination: &Path, branch: &str) -> i
         .map_err(|e| worktree_error(e, &dest, "worktree created but registration failed"))
 }
 
-fn worktree_error(error: io::Error, dest: &Path, stage: &str) -> io::Error {
+fn worktree_error(error: DocXiomError, dest: &Path, stage: &str) -> DocXiomError {
     let label = dest.file_name().unwrap_or(dest.as_os_str());
     with_context(
         error,
@@ -104,7 +99,7 @@ fn worktree_error(error: io::Error, dest: &Path, stage: &str) -> io::Error {
     )
 }
 
-fn register_worktree(dest: &Path, branch: &str) -> io::Result<PathBuf> {
+fn register_worktree(dest: &Path, branch: &str) -> Result<PathBuf> {
     let root = dest
         .canonicalize()
         .map_err(|e| with_context(e, "cannot resolve new worktree"))?;
@@ -116,7 +111,7 @@ fn register_worktree(dest: &Path, branch: &str) -> io::Result<PathBuf> {
     Ok(root)
 }
 
-fn agent_root(path: &Path) -> io::Result<PathBuf> {
+fn agent_root(path: &Path) -> Result<PathBuf> {
     let root = repository_root(path)?;
     if root != path.canonicalize()?
         || !root
@@ -143,7 +138,7 @@ fn agent_root(path: &Path) -> io::Result<PathBuf> {
 
 /// Accept individual relative files, including tracked deletions. A deleted
 /// directory must never expand a pathspec to all its former descendants.
-fn file_name<'a>(root: &Path, file: &'a Path, staged: &[PathBuf]) -> io::Result<Option<&'a str>> {
+fn file_name<'a>(root: &Path, file: &'a Path, staged: &[PathBuf]) -> Result<Option<&'a str>> {
     let name = file
         .to_str()
         .ok_or_else(|| invalid("file path must be UTF-8"))?;
@@ -187,11 +182,7 @@ fn file_name<'a>(root: &Path, file: &'a Path, staged: &[PathBuf]) -> io::Result<
 /// Only a missing path is considered for deletion. Other metadata errors
 /// propagate before staging. If Git fails after staging, selected edits may
 /// remain staged for review.
-pub fn commit_changes(
-    worktree: &Path,
-    files: &[PathBuf],
-    message: &str,
-) -> io::Result<Option<String>> {
+pub fn commit_changes(worktree: &Path, files: &[PathBuf], message: &str) -> Result<Option<String>> {
     let root = agent_root(worktree)?;
     if message.trim().is_empty() {
         return Err(invalid("commit message is empty"));
@@ -253,7 +244,7 @@ pub fn commit_changes(
     commit_id(&root, "HEAD").map(Some)
 }
 
-fn ancestor(path: &Path, a: &str, b: &str) -> io::Result<bool> {
+fn ancestor(path: &Path, a: &str, b: &str) -> Result<bool> {
     let out = invoke(path, &["merge-base", "--is-ancestor", a, b])?;
     match out.status.code() {
         Some(0) => Ok(true),
@@ -274,7 +265,7 @@ pub fn merge_into_integrate(
     worktree: &Path,
     source_commit: &str,
     expected_integrate_commit: &str,
-) -> io::Result<MergeResult> {
+) -> Result<MergeResult> {
     let root = agent_root(worktree)?;
     if repository_status(&root)? != RepositoryStatus::Clean {
         return Err(invalid("agent worktree must be clean"));

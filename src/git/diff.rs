@@ -1,38 +1,32 @@
 //! Committed history and tree comparisons.
 use super::command::{execute_git, git_text};
+use crate::{
+    Result,
+    error::{DocumentError, GitError},
+};
 
 /// Read regular Markdown blobs from a pinned tree, never following symlinks.
-pub(crate) fn markdown_blobs(path: &Path, tip: &str) -> io::Result<Vec<(PathBuf, String)>> {
+pub(crate) fn markdown_blobs(path: &Path, tip: &str) -> Result<Vec<(PathBuf, String)>> {
     let tree = execute_git(path, &["ls-tree", "-rz", "--full-tree", tip])?;
     let mut notes = Vec::new();
     for entry in tree
         .split(|b| *b == 0)
         .filter(|e| e.starts_with(b"100") && e.ends_with(b".md"))
     {
-        let entry = std::str::from_utf8(entry).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Markdown path is not valid UTF-8",
-            )
-        })?;
+        let entry = std::str::from_utf8(entry).map_err(DocumentError::Path)?;
         let (header, name) = entry
             .split_once('\t')
-            .ok_or_else(|| io::Error::other("invalid Git tree entry"))?;
+            .ok_or(GitError::InvalidOutput("invalid Git tree entry"))?;
         let id = header
             .split_whitespace()
             .last()
-            .ok_or_else(|| io::Error::other("missing blob ID"))?;
+            .ok_or(GitError::InvalidOutput("missing blob ID"))?;
         let bytes = execute_git(path, &["cat-file", "blob", id])?;
         notes.push((
             PathBuf::from(name),
-            String::from_utf8(bytes).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Markdown {name:?} is not valid UTF-8 at byte {}",
-                        e.utf8_error().valid_up_to()
-                    ),
-                )
+            String::from_utf8(bytes).map_err(|e| DocumentError::Encoding {
+                path: name.into(),
+                source: e.utf8_error(),
             })?,
         ));
     }
@@ -44,7 +38,7 @@ pub(crate) fn scan_diff(
     path: &Path,
     tip: &str,
     since: Option<&str>,
-) -> io::Result<(Option<String>, Vec<PathBuf>, Vec<u8>)> {
+) -> Result<(Option<String>, Vec<PathBuf>, Vec<u8>)> {
     let base = if let Some(rev) = since {
         Some(commit_id(path, rev)?)
     } else {
@@ -75,17 +69,11 @@ pub(crate) fn scan_diff(
     let patch = execute_git(path, &args)?;
     Ok((base, files, patch))
 }
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 /// Resolve one revision before constructing ranges or passing arguments to diff.
-pub(super) fn commit_id(path: &Path, revision: &str) -> io::Result<String> {
+pub(super) fn commit_id(path: &Path, revision: &str) -> Result<String> {
     if revision.is_empty() || revision.starts_with('-') || revision.contains(':') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid commit revision '{revision}'"),
-        ));
+        return Err(GitError::InvalidInput("invalid commit revision").into());
     }
     git_text(
         path,
@@ -106,7 +94,7 @@ pub(super) fn commit_id(path: &Path, revision: &str) -> io::Result<String> {
 /// # Errors
 /// Returns an error if either revision cannot resolve to a commit or Git
 /// cannot walk the history.
-pub fn pending_commits(path: &Path, integrated: &str, source: &str) -> io::Result<Vec<String>> {
+pub fn pending_commits(path: &Path, integrated: &str, source: &str) -> Result<Vec<String>> {
     let base = commit_id(path, integrated)?;
     let tip = commit_id(path, source)?;
     let ids = git_text(
@@ -123,7 +111,7 @@ pub fn pending_commits(path: &Path, integrated: &str, source: &str) -> io::Resul
 }
 
 /// Compare two committed trees without consulting staged or unstaged content.
-fn diff(path: &Path, from: &str, to: &str, options: &[&str]) -> io::Result<Vec<u8>> {
+fn diff(path: &Path, from: &str, to: &str, options: &[&str]) -> Result<Vec<u8>> {
     let base = commit_id(path, from)?;
     let tip = commit_id(path, to)?;
     let mut args = vec![
@@ -146,7 +134,7 @@ fn diff(path: &Path, from: &str, to: &str, options: &[&str]) -> io::Result<Vec<u
 ///
 /// # Errors
 /// Returns an error for invalid revisions or a failed Git comparison.
-pub fn committed_diff(path: &Path, from: &str, to: &str) -> io::Result<Vec<u8>> {
+pub fn committed_diff(path: &Path, from: &str, to: &str) -> Result<Vec<u8>> {
     diff(path, from, to, &["--patch", "--find-renames"])
 }
 
@@ -158,12 +146,12 @@ pub fn committed_diff(path: &Path, from: &str, to: &str) -> io::Result<Vec<u8>> 
 /// # Errors
 /// Returns an error if the revisions or comparison fail, or a filename
 /// cannot be represented on this platform.
-pub fn changed_files(path: &Path, from: &str, to: &str) -> io::Result<Vec<PathBuf>> {
+pub fn changed_files(path: &Path, from: &str, to: &str) -> Result<Vec<PathBuf>> {
     let bytes = diff(path, from, to, &["--name-only", "--no-renames", "-z"])?;
     paths(&bytes)
 }
 
-pub(super) fn paths(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
+pub(super) fn paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
     bytes
         .split(|b| *b == 0)
         .filter(|name| !name.is_empty())
@@ -174,9 +162,13 @@ pub(super) fn paths(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
                 Ok(PathBuf::from(std::ffi::OsStr::from_bytes(name)))
             }
             #[cfg(not(unix))]
-            std::str::from_utf8(name)
-                .map(PathBuf::from)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            std::str::from_utf8(name).map(PathBuf::from).map_err(|e| {
+                GitError::Encoding {
+                    operation: "diff".into(),
+                    source: e,
+                }
+                .into()
+            })
         })
         .collect()
 }
@@ -188,7 +180,7 @@ pub(super) fn paths(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
 ///
 /// # Errors
 /// Returns an error if a checked revision is missing or Git cannot resolve it.
-pub fn recheck_revisions(path: &Path, revisions: &[(&str, &str)]) -> io::Result<bool> {
+pub fn recheck_revisions(path: &Path, revisions: &[(&str, &str)]) -> Result<bool> {
     for &(revision, expected) in revisions {
         if commit_id(path, revision)? != expected {
             return Ok(false);

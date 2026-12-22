@@ -1,15 +1,9 @@
 //! Initialize tracing and translate parser and command outcomes into exit codes.
-mod cli;
-mod console;
-mod scan;
 
-use clap::{
-    CommandFactory, Parser,
-    error::{ContextKind, ErrorKind},
-};
-use docxiom::args::Cli;
+use clap::{CommandFactory, Parser, error::ErrorKind};
+use docxiom::cli::{self, args::Cli, console};
+use errxiom::Diagnose;
 use std::{env, io, process::ExitCode};
-use tracing::error;
 
 fn main() -> ExitCode {
     // Keep diagnostics on stderr so command results remain usable on stdout.
@@ -21,58 +15,50 @@ fn main() -> ExitCode {
         .without_time()
         .init();
 
-    match dispatch() {
-        Ok(code) => code,
-        Err(error) => {
-            error!("{error}");
+    let args: Vec<_> = env::args_os().collect();
+    let mut verbose = args
+        .iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| a == "-v" || a == "--verbose");
+    let mut action = "Could not display command help";
+    let result = match Cli::try_parse_from(&args) {
+        Ok(parsed) => {
+            verbose = parsed.verbose;
+            action = parsed.failure_action();
+            cli::execute(parsed)
+        }
+        Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
+            cli::write_result(format_args!("{}", e.to_string().trim_end()))
+        }
+        Err(e) => {
+            let mut words = args
+                .iter()
+                .skip(1)
+                .filter(|a| *a != "-v" && *a != "--verbose");
+            let first = words.next().and_then(|a| a.to_str());
+            let unknown = first.is_none_or(|name| {
+                name != "help"
+                    && !Cli::command()
+                        .get_subcommands()
+                        .any(|cmd| cmd.get_name() == name)
+            });
+            let timeout = words.next().is_some_and(|a| a == "timeout");
+            let mut report = cli::args::arguments(e.kind(), unknown, first, timeout);
+            if unknown && cli::help().is_err() {
+                report = report.solution(
+                    "Help output was incomplete. Check the output destination and run DocXiom --help.",
+                );
+            }
+            console::emit(report, verbose);
+            return ExitCode::from(if unknown { 2 } else { 1 });
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            console::emit(e.diagnose().failure(action), verbose);
             ExitCode::FAILURE
         }
     }
-}
-
-/// Preserve the CLI exit contract while letting Clap validate arguments.
-fn dispatch() -> io::Result<ExitCode> {
-    let args: Vec<_> = env::args_os().collect();
-    match Cli::try_parse_from(&args) {
-        Ok(parsed) => cli::execute(parsed)?,
-        Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
-            cli::write_result(format_args!("{}", e.to_string().trim_end()))?;
-        }
-        Err(e) => {
-            let first = args.get(1).and_then(|arg| arg.to_str());
-            let unknown = first.is_none_or(|name| {
-                !Cli::command()
-                    .get_subcommands()
-                    .any(|cmd| cmd.get_name() == name)
-                    && name != "help"
-            });
-            if unknown {
-                if first.is_none() {
-                    error!("unknown command: command names must be UTF-8");
-                } else if let Some(suggestion) = e.get(ContextKind::SuggestedSubcommand) {
-                    error!("unknown command. Did you mean '{suggestion}'?");
-                } else {
-                    error!("unknown command. Run DocXiom --help for available commands.");
-                }
-                cli::help()?;
-                return Ok(ExitCode::from(2));
-            }
-            // Clap's full diagnostic may echo private path or option values.
-            let mut reason = match e.kind() {
-                ErrorKind::InvalidUtf8 => "expected a UTF-8 argument".to_owned(),
-                _ => e.kind().to_string(),
-            };
-            if let Some(hint) = e
-                .get(ContextKind::SuggestedArg)
-                .or_else(|| e.get(ContextKind::SuggestedSubcommand))
-            {
-                reason.push_str(&format!(". Did you mean '{hint}'?"));
-            }
-            if let Some(usage) = e.get(ContextKind::Usage) {
-                reason.push_str(&format!("\n{usage}"));
-            }
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
-        }
-    }
-    Ok(ExitCode::SUCCESS)
 }

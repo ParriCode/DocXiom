@@ -1,24 +1,30 @@
 //! Shared Git process handling.
-use crate::failure::with_context;
+use crate::error::{GitDetail, Operation};
+use crate::{
+    Result,
+    error::{DocXiomError, GitError},
+};
 use std::{
-    fs, io,
+    fs,
     path::Path,
     process::{Command, Output},
 };
 /// Disable optional index writes and avoid inheriting another worktree from a hook.
-pub(super) fn invoke(path: &Path, args: &[&str]) -> io::Result<Output> {
+pub(super) fn invoke(path: &Path, args: &[&str]) -> Result<Output> {
     let operation = args
         .first()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing Git operation"))?;
+        .ok_or(GitError::InvalidInput("missing Git operation"))?;
     let dir = fs::canonicalize(path).map_err(|e| {
-        with_context(
-            e,
-            format!(
-                "cannot resolve {:?} for git {operation}",
-                path.file_name().unwrap_or(path.as_os_str())
-            ),
-        )
+        Operation::Directory(path.file_name().unwrap_or(path.as_os_str()).to_owned()).failed(e)
     })?;
+    if !dir
+        .metadata()
+        .map_err(|e| Operation::Directory(dir.clone().into_os_string()).failed(e))?
+        .is_dir()
+    {
+        return Err(Operation::Directory(dir.into_os_string())
+            .failed(std::io::ErrorKind::NotADirectory.into()));
+    }
     Command::new("git")
         .env("LC_ALL", "C")
         .env_remove("GIT_DIR")
@@ -42,33 +48,36 @@ pub(super) fn invoke(path: &Path, args: &[&str]) -> io::Result<Output> {
         .arg(&dir)
         .args(args)
         .output()
-        .map_err(|e| with_context(e, format!("cannot launch git {operation}")))
+        .map_err(|e| Operation::Git(operation.to_string()).failed(e))
 }
 
 /// Never echo arbitrary Git stderr, which can include paths, file data or credentials.
-pub(super) fn git_failure(path: &Path, operation: &str, out: &Output) -> io::Error {
+pub(super) fn git_failure(path: &Path, operation: &str, out: &Output) -> DocXiomError {
     let label = path.file_name().unwrap_or(path.as_os_str());
     let detail = match std::str::from_utf8(&out.stderr) {
-        Ok(text) if text.contains("Permission denied") => "permission denied",
-        Ok(text) if text.contains("not a git repository") => "not a Git repository",
+        Ok(text) if text.contains("Permission denied") => GitDetail::Permission,
+        Ok(text) if text.contains("not a git repository") => GitDetail::NotRepository,
         Ok(text)
             if text.contains("already checked out")
                 || text.contains("already used by worktree") =>
         {
-            "branch already checked out"
+            GitDetail::CheckedOut
         }
-        Ok(text) if text.contains("Needed a single revision") => "revision could not be resolved",
-        Ok(text) if text.trim().is_empty() => "no diagnostic from Git",
-        Err(_) => "non-UTF-8 Git diagnostic",
-        _ => "check repository state and permissions",
+        Ok(text) if text.contains("Needed a single revision") => GitDetail::Revision,
+        Ok(text) if text.trim().is_empty() => GitDetail::Empty,
+        Err(_) => GitDetail::Encoding,
+        _ => GitDetail::Other,
     };
-    io::Error::other(format!(
-        "git {operation} failed in {label:?} ({}): {detail}",
-        out.status
-    ))
+    GitError::Command {
+        operation: operation.into(),
+        repository: label.into(),
+        status: out.status,
+        detail,
+    }
+    .into()
 }
 
-pub(super) fn execute_git(path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+pub(super) fn execute_git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = invoke(path, args)?;
     if !out.status.success() {
         return Err(git_failure(
@@ -80,19 +89,17 @@ pub(super) fn execute_git(path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-pub(super) fn git_text(path: &Path, args: &[&str]) -> io::Result<String> {
+pub(super) fn git_text(path: &Path, args: &[&str]) -> Result<String> {
     let mut bytes = execute_git(path, args)?;
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
     String::from_utf8(bytes).map_err(|e| {
         let operation = args.first().copied().unwrap_or("command");
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "git {operation} returned invalid UTF-8 at byte {}",
-                e.utf8_error().valid_up_to()
-            ),
-        )
+        GitError::Encoding {
+            operation: operation.into(),
+            source: e.utf8_error(),
+        }
+        .into()
     })
 }
