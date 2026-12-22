@@ -4,7 +4,7 @@ use super::{
     command::{execute_git, git_text},
 };
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
 };
 /// Resolve a directory inside a working tree to its canonical root.
@@ -12,15 +12,18 @@ use std::{
 /// # Errors
 /// Returns an error for inaccessible paths, bare repositories, invalid UTF-8
 /// output or Git failures, including a missing Git executable.
-pub fn repository_root(path: &Path) -> io::Result<PathBuf> {
-    fs::canonicalize(git_text(path, &["rev-parse", "--show-toplevel"])?)
+pub fn repository_root(path: &Path) -> crate::Result<PathBuf> {
+    Ok(fs::canonicalize(git_text(
+        path,
+        &["rev-parse", "--show-toplevel"],
+    )?)?)
 }
 
 /// Inspect the entire worktree, including untracked files and excluding ignored files.
 ///
 /// # Errors
 /// Returns an error if Git cannot inspect the directory or its index.
-pub fn repository_status(path: &Path) -> io::Result<RepositoryStatus> {
+pub fn repository_status(path: &Path) -> crate::Result<RepositoryStatus> {
     let out = execute_git(
         path,
         &[
@@ -46,7 +49,7 @@ pub fn repository_status(path: &Path) -> io::Result<RepositoryStatus> {
 ///
 /// # Errors
 /// Returns an error if Git fails or the branch name is not UTF-8.
-pub fn current_branch(path: &Path) -> io::Result<Option<String>> {
+pub fn current_branch(path: &Path) -> crate::Result<Option<String>> {
     let branch = git_text(path, &["branch", "--show-current"])?;
     Ok((!branch.is_empty()).then_some(branch))
 }
@@ -55,7 +58,7 @@ pub fn current_branch(path: &Path) -> io::Result<Option<String>> {
 ///
 /// # Errors
 /// Returns an error if Git cannot read the repository or resolve HEAD.
-pub fn head_commit(path: &Path) -> io::Result<Option<String>> {
+pub fn head_commit(path: &Path) -> crate::Result<Option<String>> {
     let id = git_text(
         path,
         &[
@@ -74,7 +77,7 @@ pub fn head_commit(path: &Path) -> io::Result<Option<String>> {
 ///
 /// # Errors
 /// Returns an error if Git fails or a branch name is not UTF-8.
-pub fn list_branches(path: &Path) -> io::Result<Vec<String>> {
+pub fn list_branches(path: &Path) -> crate::Result<Vec<String>> {
     let names = git_text(
         path,
         &[

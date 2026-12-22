@@ -1,15 +1,17 @@
 //! Terminal presentation for CLI results. Keep machine output free of decoration.
-use docxiom::{analysis::ScanReport, config::DocxiomConfig};
+use crate::{analysis::ScanReport, config::DocxiomConfig};
 use std::{
     env,
     io::{self, IsTerminal},
 };
 
-pub(super) fn interactive() -> bool {
+/// Return whether stdout is a terminal suitable for human-readable output.
+pub fn interactive() -> bool {
     io::stdout().is_terminal()
 }
 
-pub(super) fn color_enabled(stream: &impl IsTerminal) -> bool {
+/// Allow ANSI colors only for a terminal when NO_COLOR is unset and TERM is not dumb.
+pub fn color_enabled(stream: &impl IsTerminal) -> bool {
     stream.is_terminal()
         && env::var_os("NO_COLOR").is_none()
         && env::var("TERM").as_deref() != Ok("dumb")
@@ -24,7 +26,7 @@ fn paint(code: &str, text: &str) -> String {
 }
 
 /// Escape control characters from repository data before terminal display.
-pub(super) fn safe(text: &str) -> String {
+pub fn safe(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() {
@@ -36,7 +38,8 @@ pub(super) fn safe(text: &str) -> String {
         .collect()
 }
 
-pub(super) fn heading(text: &str) -> String {
+/// Format a trusted heading using the color policy for stdout.
+pub fn heading(text: &str) -> String {
     format!("{}  /  {}", paint("1;36", "DocXiom"), paint("1", text))
 }
 
@@ -68,7 +71,8 @@ pub(super) fn repositories(config: &DocxiomConfig) -> String {
     rows.join("\n")
 }
 
-pub(super) fn report(scan: &ScanReport) -> String {
+/// Render ranked evidence for the terminal without writing to stdout.
+pub fn report(scan: &ScanReport) -> String {
     let mut rows = vec![
         heading("Scan"),
         format!(
@@ -135,4 +139,11 @@ pub(super) fn report(scan: &ScanReport) -> String {
         }
     }
     rows.join("\n")
+}
+
+/// Emit one ErrXiom diagnostic on stderr with per-command verbosity.
+pub fn emit(report: errxiom::Diagnosis, verbose: bool) {
+    let rendered = report.verbose(verbose).to_string();
+    // The tracing subscriber already writes the ERROR level.
+    tracing::error!("{}", rendered.strip_prefix("ERROR ").unwrap_or(&rendered));
 }

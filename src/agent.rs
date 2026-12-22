@@ -1,7 +1,11 @@
 //! Run a trusted external agent with separate instructions and TOON evidence.
 //! The caller selects an isolated workspace. A working directory is not a sandbox.
 
-use crate::failure::with_context;
+use crate::error::with_context;
+use crate::{
+    Result,
+    error::{AgentError, ConfigError},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
@@ -46,54 +50,48 @@ fn default_timeout() -> u64 {
 }
 
 impl AgentConfig {
-    pub(crate) fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.timeout == 0 || self.instructions.as_os_str().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(ConfigError::Invalid(
                 "[agent] requires non-empty instructions and a positive timeout in seconds",
-            ));
+            )
+            .into());
         }
         Ok(())
     }
 
-    pub(crate) fn script_path(path: &Path) -> io::Result<PathBuf> {
+    pub(crate) fn script_path(path: &Path) -> Result<PathBuf> {
         let path = regular_file(path)
-            .map_err(|e| crate::failure::with_context(e, "invalid agent script"))?;
+            .map_err(|e| crate::error::with_context(e, "invalid agent script"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if path.metadata()?.permissions().mode() & 0o111 == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "agent script is not executable",
-                ));
+                return Err(AgentError::NotExecutable.into());
             }
         }
         Ok(path)
     }
 
-    pub(crate) fn policy_path(path: &Path) -> io::Result<PathBuf> {
+    pub(crate) fn policy_path(path: &Path) -> Result<PathBuf> {
         read_policy(path).map(|(path, _)| path)
     }
 }
 
-fn read_policy(path: &Path) -> io::Result<(PathBuf, String)> {
+fn read_policy(path: &Path) -> Result<(PathBuf, String)> {
     let path =
         regular_file(path).map_err(|e| with_context(e, "cannot locate agent instructions"))?;
     let text = std::fs::read_to_string(&path)
-        .map_err(|e| with_context(e, "cannot read agent instructions as UTF-8"))?;
+        .map_err(|e| crate::error::Operation::Instructions.failed(e))?;
     if text.trim().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "agent instructions are empty. Select a non-empty file or run instructions default",
-        ));
+        return Err(AgentError::EmptyInstructions.into());
     }
     Ok((path, text))
 }
 
 /// Keep policy and evidence distinct even when a provider accepts only one stream.
 #[cfg(unix)]
-fn build_prompt(config: &AgentConfig, context: &str) -> io::Result<String> {
+fn build_prompt(config: &AgentConfig, context: &str) -> Result<String> {
     let mut prompt = if config.instructions == Path::new("default") {
         include_str!("../resources/AGENTS.md").to_owned()
     } else {
@@ -109,13 +107,12 @@ fn build_prompt(config: &AgentConfig, context: &str) -> io::Result<String> {
     Ok(prompt)
 }
 
-fn regular_file(path: &Path) -> io::Result<PathBuf> {
-    let path = path.canonicalize()?;
+fn regular_file(path: &Path) -> Result<PathBuf> {
+    let path = path
+        .canonicalize()
+        .map_err(|e| crate::error::Operation::AgentFile.failed(e))?;
     if !path.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a regular file",
-        ));
+        return Err(AgentError::ExpectedFile.into());
     }
     Ok(path)
 }
@@ -129,37 +126,7 @@ pub struct AgentResult {
     pub duration: Duration,
 }
 
-/// A failed script exit. Downcast the inner [`io::Error`] payload to inspect it.
-/// Display and Debug omit untrusted diagnostic content.
-pub struct AgentFailure {
-    /// Exit code or signal from the operating system.
-    pub status: std::process::ExitStatus,
-    /// First 8 KiB of stderr. May contain secrets. Never log verbatim.
-    pub stderr: Vec<u8>,
-    /// Whether additional diagnostic bytes were discarded.
-    pub truncated: bool,
-}
-
-impl std::fmt::Display for AgentFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "agent failed ({})", self.status)?;
-        match self.status.code() {
-            Some(127) => {
-                f.write_str(". Check that the provider CLI is installed and available on PATH")
-            }
-            Some(126) => f.write_str(". Check provider executable permissions"),
-            _ => Ok(()),
-        }
-    }
-}
-
-impl std::fmt::Debug for AgentFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
-
-impl std::error::Error for AgentFailure {}
+pub use crate::error::AgentFailure;
 
 /// Run a trusted script directly in the supplied workspace on Unix.
 ///
@@ -172,13 +139,10 @@ impl std::error::Error for AgentFailure {}
 /// non-UTF-8 stdout, output above 4 MiB or timeout. On timeout, terminate the
 /// process group. Detached processes may survive. Other platforms return
 /// [`io::ErrorKind::Unsupported`].
-pub fn execute(config: &AgentConfig, workspace: &Path, context: &str) -> io::Result<AgentResult> {
+pub fn execute(config: &AgentConfig, workspace: &Path, context: &str) -> Result<AgentResult> {
     config.validate()?;
     if unset(&config.script) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "configure the agent with agent script <PATH>",
-        ));
+        return Err(AgentError::MissingScript.into());
     }
     #[cfg(unix)]
     {
@@ -187,14 +151,14 @@ pub fn execute(config: &AgentConfig, workspace: &Path, context: &str) -> io::Res
     #[cfg(not(unix))]
     {
         let _ = (workspace, context);
-        Err(io::ErrorKind::Unsupported.into())
+        Err(AgentError::Unsupported.into())
     }
 }
 
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use crate::failure::{with_context, with_secondary};
+    use crate::error::with_secondary;
     use rustix::{
         io::ioctl_fionbio,
         process::{Pid, Signal, kill_process_group},
@@ -210,17 +174,14 @@ mod unix {
         config: &AgentConfig,
         workspace: &Path,
         context: &str,
-    ) -> io::Result<AgentResult> {
+    ) -> Result<AgentResult> {
         let script = AgentConfig::script_path(&config.script)?;
         let prompt = build_prompt(config, context)?;
         let root = workspace
             .canonicalize()
-            .map_err(|e| with_context(e, "cannot resolve agent workspace"))?;
+            .map_err(|e| crate::error::Operation::Workspace.failed(e))?;
         if !root.metadata()?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "invalid agent workspace",
-            ));
+            return Err(AgentError::Workspace.into());
         }
         let start = Instant::now();
         let mut child = Command::new(script)
@@ -232,7 +193,7 @@ mod unix {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| with_context(e, "cannot launch agent script"))?;
+            .map_err(|e| crate::error::Operation::Script.failed(e))?;
         let limit = Duration::from_secs(config.timeout);
         let (response, input_error) = exchange(&mut child, prompt.as_bytes(), start, limit)
             .map_err(|e| {
@@ -240,7 +201,7 @@ mod unix {
                 if let Err(kill) = kill_process_group(Pid::from_child(&child), Signal::KILL)
                     && kill != rustix::io::Errno::SRCH
                 {
-                    error = with_secondary(error, "cannot stop agent group", kill.into());
+                    error = with_secondary(error, "cannot stop agent group", io::Error::from(kill));
                     if let Err(stop) = child.kill() {
                         return with_secondary(error, "cannot stop agent process", stop);
                     }
@@ -258,18 +219,17 @@ mod unix {
         if !status.success() {
             let truncated = diagnostics.len() > 8192;
             diagnostics.truncate(8192);
-            return Err(io::Error::other(AgentFailure {
+            return Err(AgentError::Failed(AgentFailure {
                 status,
                 stderr: diagnostics,
                 truncated,
-            }));
+            })
+            .into());
         }
         if let Some(error) = input_error {
-            return Err(with_context(error, "cannot deliver prompt to agent"));
+            return Err(crate::error::Operation::Transport.failed(error));
         }
-        let output = String::from_utf8(bytes).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "agent stdout must be UTF-8")
-        })?;
+        let output = String::from_utf8(bytes).map_err(|e| AgentError::Encoding(e.utf8_error()))?;
         Ok(AgentResult {
             output,
             duration: start.elapsed(),
@@ -282,14 +242,14 @@ mod unix {
         mut input: &[u8],
         start: Instant,
         limit: Duration,
-    ) -> io::Result<(std::process::Output, Option<io::Error>)> {
+    ) -> Result<(std::process::Output, Option<io::Error>)> {
         let missing = || io::Error::other("missing agent pipe");
         let stdin = child.stdin.take().ok_or_else(missing)?;
         let mut stdout = child.stdout.take().ok_or_else(missing)?;
         let mut stderr = child.stderr.take().ok_or_else(missing)?;
-        ioctl_fionbio(&stdin, true)?;
-        ioctl_fionbio(&stdout, true)?;
-        ioctl_fionbio(&stderr, true)?;
+        ioctl_fionbio(&stdin, true).map_err(io::Error::from)?;
+        ioctl_fionbio(&stdout, true).map_err(io::Error::from)?;
+        ioctl_fionbio(&stderr, true).map_err(io::Error::from)?;
         let mut writer = Some(stdin);
         let mut output = Vec::new();
         let mut diagnostics = Vec::new();
@@ -298,13 +258,7 @@ mod unix {
         let (mut out_done, mut err_done) = (false, false);
         loop {
             if start.elapsed() >= limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "agent execution timed out after {} seconds",
-                        limit.as_secs()
-                    ),
-                ));
+                return Err(AgentError::Timeout(limit.as_secs()).into());
             }
             let mut progress = false;
             if let Some(pipe) = &mut writer {
@@ -336,10 +290,7 @@ mod unix {
                         progress = true;
                         if is_output {
                             if output.len() + n > 4 * 1024 * 1024 {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "agent stdout exceeds 4 MiB",
-                                ));
+                                return Err(AgentError::OutputLimit.into());
                             }
                             output.extend_from_slice(&buffer[..n]);
                         } else {
@@ -349,7 +300,7 @@ mod unix {
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(with_context(e, "cannot read agent pipe")),
+                    Err(e) => return Err(crate::error::Operation::Transport.failed(e)),
                 }
             }
             if writer.is_none()

@@ -13,6 +13,10 @@
 //! repositories; [`DocxiomConfig::save`] reconstructs the marked entry.
 
 use crate::git::repository_root;
+use crate::{
+    Result,
+    error::{ConfigError, DocXiomError},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -22,7 +26,7 @@ use std::{
     sync::{OnceLock, RwLock},
 };
 
-static CONFIG: OnceLock<Result<RwLock<DocxiomConfig>, io::Error>> = OnceLock::new();
+static CONFIG: OnceLock<Result<RwLock<DocxiomConfig>>> = OnceLock::new();
 
 /// Code repositories and a separate knowledge repository path.
 ///
@@ -56,7 +60,7 @@ impl DocxiomConfig {
     /// # Errors
     ///
     /// Returns the cached read or TOML decoding error if initialization fails.
-    pub fn instance() -> Result<&'static RwLock<Self>, &'static io::Error> {
+    pub fn instance() -> std::result::Result<&'static RwLock<Self>, &'static DocXiomError> {
         CONFIG
             .get_or_init(|| Self::load_config(".docxiom/config.toml").map(RwLock::new))
             .as_ref()
@@ -85,9 +89,9 @@ impl DocxiomConfig {
     /// for repository in &config.git_repositories {
     ///     println!("{}: {}", repository.name, repository.path.display());
     /// }
-    /// # Ok::<(), std::io::Error>(())
+    /// # Ok::<(), docxiom::DocXiomError>(())
     /// ```
-    pub fn load_config(path: impl AsRef<Path>) -> io::Result<Self> {
+    pub fn load_config(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
@@ -103,13 +107,16 @@ impl DocxiomConfig {
                 match OpenOptions::new().write(true).create_new(true).open(path) {
                     Ok(_) => String::new(),
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        fs::read_to_string(path)
-                            .map_err(|error| file_error("read configuration file", path, error))?
+                        fs::read_to_string(path).map_err(|error| {
+                            crate::error::Operation::ReadSettings(path.into()).failed(error)
+                        })?
                     }
                     Err(error) => return Err(file_error("create configuration file", path, error)),
                 }
             }
-            Err(error) => return Err(file_error("read configuration file", path, error)),
+            Err(error) => {
+                return Err(crate::error::Operation::ReadSettings(path.into()).failed(error));
+            }
         };
         Self::parse_config(path, &contents)
     }
@@ -118,21 +125,24 @@ impl DocxiomConfig {
     ///
     /// # Errors
     /// Returns an error for missing, unreadable or malformed configuration.
-    pub fn read_existing(path: &Path) -> io::Result<Self> {
-        let contents =
-            fs::read_to_string(path).map_err(|e| file_error("read configuration file", path, e))?;
+    pub fn read_existing(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .map_err(|e| crate::error::Operation::ReadSettings(path.into()).failed(e))?;
         Self::parse_config(path, &contents)
     }
 
-    fn parse_config(path: &Path, contents: &str) -> io::Result<Self> {
+    fn parse_config(path: &Path, contents: &str) -> Result<Self> {
         let mut config: Self = toml::from_str(contents).map_err(|error| {
             // The default TOML diagnostic can quote secrets from the input.
-            let location = error.span().and_then(|span| contents.get(..span.start))
-                .map(|before| format!(" at line {}", before.bytes().filter(|&b| b == b'\n').count() + 1))
-                .unwrap_or_default();
-            io::Error::new(io::ErrorKind::InvalidData, format!(
-                "configuration file '{}' has invalid TOML or incompatible configuration values{location}. Check syntax and field types.", path.display()
-            ))
+            let line = error
+                .span()
+                .and_then(|span| contents.get(..span.start))
+                .map(|before| before.bytes().filter(|&b| b == b'\n').count() + 1);
+            ConfigError::Toml {
+                path: path.to_owned(),
+                line,
+                source: Box::new(error),
+            }
         })?;
         config.config_path = path.to_owned();
         config.validate()?;
@@ -149,19 +159,11 @@ impl DocxiomConfig {
     }
 
     /// Check the full list in its on-disk form before separating or writing roles.
-    fn validate(&self) -> io::Result<()> {
+    fn validate(&self) -> Result<()> {
         if let Some(agent) = &self.agent {
             agent.validate()?;
         }
-        let invalid = |reason: &str| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "invalid configuration '{}': {reason}",
-                    self.config_path.display()
-                ),
-            )
-        };
+        let invalid = |reason| DocXiomError::Config(ConfigError::Invalid(reason));
         let mut paths = HashSet::new();
         let mut marked = false;
         for repo in &self.git_repositories {
@@ -190,7 +192,7 @@ impl DocxiomConfig {
     /// # Errors
     /// Rejects unknown settings, invalid files and nonpositive timeouts.
     /// A failed save restores the previous agent settings.
-    pub fn set_agent_option(&mut self, option: &str, value: &std::ffi::OsStr) -> io::Result<()> {
+    pub fn set_agent_option(&mut self, option: &str, value: &std::ffi::OsStr) -> Result<()> {
         use crate::agent::AgentConfig;
         let mut agent = self.agent.clone().unwrap_or_default();
         match option {
@@ -202,18 +204,15 @@ impl DocxiomConfig {
                     .to_str()
                     .and_then(|s| s.parse::<u64>().ok())
                     .filter(|&n| n > 0 && n <= i64::MAX as u64)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "agent timeout requires a positive whole number of seconds",
-                        )
-                    })?
+                    .ok_or(ConfigError::InvalidOption(
+                        "agent timeout requires a positive whole number of seconds",
+                    ))?
             }
             _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                return Err(ConfigError::InvalidOption(
                     "expected agent script, instructions, timeout or show",
-                ));
+                )
+                .into());
             }
         }
         self.update_and_save(|config| config.agent = Some(agent))
@@ -231,15 +230,12 @@ impl DocxiomConfig {
     ///
     /// Returns Git, path, duplicate-registration, or persistence errors.
     /// A failed save restores the previous in-memory configuration.
-    pub fn add_repository(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+    pub fn add_repository(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let root = repository_root(path.as_ref())?;
         if self.git_knowledge_database.as_ref() == Some(&root)
             || self.git_repositories.iter().any(|repo| repo.path == root)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "repository already registered",
-            ));
+            return Err(ConfigError::DuplicateRepository.into());
         }
         let name = repository_name(&root)?;
         self.update_and_save(move |config| {
@@ -266,7 +262,7 @@ impl DocxiomConfig {
     /// Returns Git, path, or persistence errors.
     /// A failed save restores both the previous repository vector and knowledge
     /// path. Warnings describing a switch are emitted only after saving.
-    pub fn set_database(&mut self, path: impl AsRef<Path>) -> io::Result<bool> {
+    pub fn set_database(&mut self, path: impl AsRef<Path>) -> Result<bool> {
         let root = repository_root(path.as_ref())?;
         if self.git_knowledge_database.as_ref() == Some(&root) {
             tracing::warn!(
@@ -305,7 +301,7 @@ impl DocxiomConfig {
     }
 
     /// Apply a validated operation and restore memory if persistence fails.
-    fn update_and_save(&mut self, update: impl FnOnce(&mut Self)) -> io::Result<()> {
+    fn update_and_save(&mut self, update: impl FnOnce(&mut Self)) -> Result<()> {
         let previous = self.clone();
         update(self);
         if let Err(error) = self.save() {
@@ -315,7 +311,7 @@ impl DocxiomConfig {
         Ok(())
     }
 
-    fn knowledge_entry(&self) -> io::Result<Option<Repository>> {
+    fn knowledge_entry(&self) -> Result<Option<Repository>> {
         let Some(path) = &self.git_knowledge_database else {
             return Ok(None);
         };
@@ -346,24 +342,18 @@ impl DocxiomConfig {
     /// errors. A failed replacement leaves the original file untouched.
     /// If removing our temporary file also fails, the diagnostic includes both
     /// failures and the error kind reflects the original operation.
-    pub fn save(&self) -> io::Result<()> {
+    pub fn save(&self) -> Result<()> {
         if self.git_repositories.iter().any(|repo| repo.knowledge_base) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "code sources cannot have knowledge_base = true",
-            ));
+            return Err(
+                ConfigError::Invalid("code sources cannot have knowledge_base = true").into(),
+            );
         }
         let mut stored = self.clone();
         if let Some(entry) = self.knowledge_entry()? {
             stored.git_repositories.push(entry);
         }
         stored.validate()?;
-        let contents = toml::to_string_pretty(&stored).map_err(|error| {
-            io::Error::other(format!(
-                "could not serialize configuration for '{}': {error}",
-                self.config_path.display()
-            ))
-        })?;
+        let contents = toml::to_string_pretty(&stored).map_err(ConfigError::Serialize)?;
         let temporary = self.config_path.with_extension("toml.tmp");
         let mut file = OpenOptions::new()
             .write(true)
@@ -388,28 +378,27 @@ impl DocxiomConfig {
         result.map_err(|primary| match fs::remove_file(&temporary) {
             Ok(()) => primary,
             Err(e) if e.kind() == io::ErrorKind::NotFound => primary,
-            Err(cleanup) => crate::failure::with_secondary(
+            Err(cleanup) => crate::error::with_secondary(
                 primary,
-                format!("could not remove temporary configuration file {temporary:?}"),
+                "could not remove temporary configuration file",
                 cleanup,
             ),
         })
     }
 }
 
-fn repository_name(root: &Path) -> io::Result<String> {
+fn repository_name(root: &Path) -> Result<String> {
     root.file_name()
         .unwrap_or(root.as_os_str())
         .to_str()
         .map(str::to_owned)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "repository name must be UTF-8"))
+        .ok_or_else(|| ConfigError::Invalid("repository name must be UTF-8").into())
 }
 
-/// Attach the operation and target path while preserving the OS error kind.
-fn file_error(operation: &str, path: &Path, error: io::Error) -> io::Error {
-    crate::failure::with_context(error, format!("could not {operation} '{}'", path.display()))
+/// Retain the failed write stage and path for library callers.
+fn file_error(operation: &'static str, path: &Path, error: io::Error) -> DocXiomError {
+    crate::error::Operation::SaveSettings(operation, path.into()).failed(error)
 }
-
 /// A local Git root; the knowledge base uses the same representation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Repository {

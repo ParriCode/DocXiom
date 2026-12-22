@@ -17,14 +17,16 @@ DocXiom/
 ├── resources/AGENTS.md           Bundled documentation review instructions
 ├── src/                          Rust library and CLI
 │   ├── main.rs                   Startup, parsing and exit codes
-│   ├── args.rs                   Clap command definitions
-│   ├── cli.rs                    Typed command dispatch and completions
-│   ├── console.rs                Terminal formatting and color selection
+│   ├── cli/                      Command-line interface
+│   │   ├── mod.rs                CLI module exports
+│   │   ├── args.rs               Clap command definitions
+│   │   ├── commands.rs           Typed dispatch and completions
+│   │   └── console.rs            Terminal formatting and color selection
 │   ├── lib.rs                    Public library modules
 │   ├── analysis.rs               Ranked Git and Markdown evidence in TOON
 │   ├── agent.rs                  External script execution on Unix
 │   ├── config.rs                 Repository registration and TOML persistence
-│   ├── failure.rs                I/O error context and secondary failures
+│   ├── error.rs                  Typed failures, causes and recovery categories
 │   ├── git/                      Local Git operations
 │   │   ├── mod.rs                Public API and shared types
 │   │   ├── command.rs            Git process execution
@@ -37,8 +39,9 @@ DocXiom/
 │   ├── agent.rs                  Script protocol and deadlines
 │   ├── config.rs                 Configuration loading, updates and rollback
 │   ├── git.rs                    Git queries against disposable repositories
+│   ├── diagnosis.rs              Error codes, guidance and privacy
 │   ├── git_write.rs              Isolated Git writes and conflict handling
-│   └── cli.rs                    Placeholder command behavior
+│   └── cli.rs                    Command output, diagnostics and exit codes
 ├── .gitignore                    Files excluded from version control
 ├── AGENTS.md                     Instructions for coding agents
 ├── Cargo.toml                    Package metadata and dependencies
@@ -51,15 +54,44 @@ The CLI creates `.docxiom/` in its working directory, shown here at the project 
 
 ## Current CLI
 
-[main.rs](../src/main.rs) parses [Clap arguments](../src/args.rs) and passes
-one command to [cli.rs](../src/cli.rs). Help, version and shell completions
+[main.rs](../src/main.rs) parses [Clap arguments](../src/cli/args.rs) and passes
+one command to [commands.rs](../src/cli/commands.rs). Help, version and shell completions
 work without loading configuration. [config.rs](../src/config.rs)
 stores local Git roots in `.docxiom/config.toml`. `add` registers a source,
 `set` selects a separate knowledge repository and `list` shows both roles.
 See the [CLI examples](../README.md#current-cli) and
 [failure handling before integration](git-integration.md#failure-handling-before-integration).
 
-### CLI backlog
+## Error boundaries
+
+The library returns [`docxiom::Result<T>`](../src/error.rs). Its error type,
+`DocXiomError`, uses `thiserror` to preserve the operation and cause.
+
+| Producer | Information available to callers |
+| --- | --- |
+| Filesystem | Original I/O error and OS category |
+| Configuration | TOML location, validation failure or serialization error |
+| Git | Operation, exit status, safe diagnostic or failed precondition |
+| Markdown | Note path and VaultDB frontmatter or UTF-8 error |
+| Analysis | Missing input, patch encoding or TOON serialization error |
+| Agent | Timeout, protocol failure or process status with bounded stderr |
+
+A context wrapper identifies the failed stage. A secondary error retains both
+the primary failure and a failed cleanup or recheck. The configuration singleton
+lends its cached error to callers.
+
+[ErrXiom](https://github.com/ParriCode/ErrXiom) derives guidance for domain
+errors. `DocXiomError` implements `Diagnose` and delegates to those errors.
+Its wrappers retain safe context, including a failed cleanup. The CLI and
+library share `docxiom::Result` through dispatch.
+
+[commands.rs](../src/cli/commands.rs) names the action. [args.rs](../src/cli/args.rs)
+handles parser failures. [main.rs](../src/main.rs) chooses the exit code and
+passes the diagnosis to [console.rs](../src/cli/console.rs) for rendering.
+Only `-v` or `--verbose` displays technical details.
+See [error handling](error-handling.md) for examples.
+
+## CLI backlog
 
 - [ ] Support `add <PATH>...`. Validate all repositories before saving once.
   Leave the registration list unchanged if any path fails validation.
@@ -97,7 +129,7 @@ to original paths. Renaming prevents a selected `AGENTS.md` from becoming
 workspace policy. The [Codex adapter](../scripts/codex.sh) requests a read-only
 review and the CLI prints the response. Plain `scan` renders the structured
 report in terminals and emits TOON when piped. The presentation layer in
-[console.rs](../src/console.rs) leaves ranking and agent input unchanged.
+[console.rs](../src/cli/console.rs) leaves ranking and agent input unchanged.
 
 Call [agent::execute](../src/agent.rs) with the [agent settings](../README.md#external-agent-scripts),
 an isolated workspace and the TOON string. The library starts the executable

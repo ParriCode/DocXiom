@@ -22,7 +22,7 @@ impl Fixture {
         self.0.join(".docxiom/config.toml")
     }
 
-    fn load(&self, contents: &str) -> io::Result<DocxiomConfig> {
+    fn load(&self, contents: &str) -> docxiom::Result<DocxiomConfig> {
         let path = self.config_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
@@ -80,6 +80,15 @@ fn malformed_toml_and_wrong_types_explain_failure() {
     for contents in ["repositories = [", "repositories = 42"] {
         let error = fixture.load(contents).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(matches!(
+            error.primary(),
+            docxiom::DocXiomError::Config(docxiom::error::ConfigError::Toml { .. })
+        ));
+        assert!(
+            std::error::Error::source(&error)
+                .and_then(|e| e.source())
+                .is_some_and(|e| e.is::<Box<toml::de::Error>>())
+        );
         assert!(error.to_string().contains("invalid TOML"));
         assert!(
             error
@@ -191,6 +200,26 @@ fn invalid_entries_are_rejected_on_load_and_save() {
         io::ErrorKind::InvalidData
     );
     assert_eq!(fs::read_to_string(f.config_path()).unwrap(), source);
+}
+
+#[test]
+fn cleanup_failure_preserves_the_original_error_and_both_diagnostics() {
+    use docxiom::DocXiomError;
+    let error = DocXiomError::Secondary {
+        source: Box::new(DocXiomError::Context {
+            context: "cannot replace configuration".into(),
+            source: Box::new(io::Error::from(io::ErrorKind::PermissionDenied).into()),
+        }),
+        context: "cannot remove temporary file",
+        cleanup: Box::new(io::Error::from(io::ErrorKind::DirectoryNotEmpty).into()),
+    };
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(matches!(error.primary(), DocXiomError::Io(e) if e.kind() == error.kind()));
+    assert!(matches!(&error, DocXiomError::Secondary { cleanup, .. }
+        if cleanup.kind() == io::ErrorKind::DirectoryNotEmpty));
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains("cannot replace configuration"));
+    assert!(diagnostic.contains("cannot remove temporary file"));
 }
 
 #[test]

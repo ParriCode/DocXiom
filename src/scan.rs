@@ -1,30 +1,32 @@
 //! Read-only scan and warning-only integration previews.
-use docxiom::{analysis, args::ScanArgs, config::DocxiomConfig};
-use std::{io, path::Path};
+use crate::{analysis, cli::ScanArgs, config::DocxiomConfig};
+use std::path::Path;
 use tracing::warn;
 
 /// Choose a terminal report or machine-readable output. Only --agent runs a script.
-pub(super) fn scan(args: ScanArgs) -> io::Result<String> {
+pub(super) fn scan(args: ScanArgs) -> crate::Result<String> {
     let since = args.since.as_deref();
     let config = DocxiomConfig::read_existing(Path::new(".docxiom/config.toml"))?;
-    if args.pretty || (!args.toon && !args.agent && crate::console::interactive()) {
-        return Ok(crate::console::report(&analysis::report(&config, since)?));
+    if args.pretty || (!args.toon && !args.agent && crate::cli::console::interactive()) {
+        return Ok(crate::cli::console::report(&analysis::report(
+            &config, since,
+        )?));
     }
     if args.agent {
         #[cfg(unix)]
         {
-            if crate::console::interactive() {
+            if crate::cli::console::interactive() {
                 tracing::info!("Preparing agent review…");
             }
             let response = analysis::review(&config, since)?;
-            return Ok(if crate::console::interactive() {
+            return Ok(if crate::cli::console::interactive() {
                 format!(
                     "{}\n\n{}",
-                    crate::console::heading("Agent review"),
+                    crate::cli::console::heading("Agent review"),
                     response
                         .trim_end()
                         .lines()
-                        .map(crate::console::safe)
+                        .map(crate::cli::console::safe)
                         .collect::<Vec<_>>()
                         .join("\n")
                 )
@@ -33,10 +35,7 @@ pub(super) fn scan(args: ScanArgs) -> io::Result<String> {
             });
         }
         #[cfg(not(unix))]
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "agent review requires Unix",
-        ));
+        return Err(crate::error::AgentError::Unsupported.into());
     }
     analysis::scan(&config, since)
 }

@@ -1,119 +1,215 @@
 # Error handling in DocXiom
 
-Preserve enough information for callers to decide how to recover without parsing messages.
-Tell users what failed, what changed and what they can safely do next.
+## Required CLI diagnostic
 
-## Choose the return type
+Every new or changed CLI failure must answer three questions in this order.
+[ErrXiom](https://github.com/ParriCode/ErrXiom) renders the diagnostic.
+Use the global `-v` or `--verbose` flag before or after a command for details.
 
-| Situation | Return type |
+| Section | Question | Required content |
+| --- | --- | --- |
+| **ERROR** | What failed? | Name the action the user requested. Include a safe identifier when it helps locate the problem. |
+| **Reason** | Why did it fail? | Explain the cause in plain language. For invalid input, identify the argument and the requirement it violates. |
+| **Solution** | How can I fix it? | Give a specific, safe next step. Include a valid command when useful. |
+| **Technical details** | What happened internally? | Only in verbose mode, append verified details such as component, function, operation, error kind and status. |
+
+For example, when `add` cannot find the supplied directory, show this by default.
+
+```text
+ERROR [IO-001] Could not add repository
+
+  Reason
+    The specified directory does not exist.
+
+  Solution
+    Check the directory name. For a relative path, check which directory you ran DocXiom from.
+```
+
+With `-v` or `--verbose`, keep the same message and append only known facts.
+In this example, path resolution failed before Git started.
+
+```text
+  Technical details
+    Filesystem · std::fs::canonicalize · NotFound · OS code 2
+```
+
+Choose the reason from the failed operation **and** the typed cause.
+`NotFound` while launching Git means the executable could not be located.
+In that case, suggest checking the installation and `PATH`. Asking the user
+to change the repository path would send them in the wrong direction.
+
+- Distinguish invalid input and configuration from environment, dependency,
+  operational and internal failures. If the cause is uncertain, say what is
+  known and suggest a safe check. Avoid assigning blame.
+- If an operation partially succeeded, explain what changed or remains
+  uncertain before suggesting a retry. Include failed cleanup in the same report.
+- Protect private data in both modes. Omit credentials, private paths, raw
+  stderr, debug dumps and full cause chains (`{error:#}`). TOML and VaultDB
+  sources may quote secrets. Bound and escape any external text you display.
+
+## Error handling states
+
+This diagram shows the workflow for a failed operation. A successful
+recovery resumes the command. Only unresolved failures reach the CLI reporter.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PreserveCause
+    PreserveCause --> Recover: Known condition with a safe recovery
+    Recover --> ResumeCommand: Recovered
+    ResumeCommand --> [*]
+    Recover --> CheckState: Recovery failed
+    PreserveCause --> CheckState: No safe recovery
+    CheckState --> PreserveBoth: Cleanup or verification also failed
+    PreserveBoth --> Error
+    CheckState --> Error: No secondary failure
+    Error: ERROR — Name the failed action
+    Error --> Reason
+    Reason: Reason — Explain the cause and any partial changes
+    Reason --> Solution
+    Solution: Solution — Give a safe next step
+    Solution --> Report: Normal mode
+    Solution --> TechnicalDetails: Verbose mode
+    TechnicalDetails --> Report: Append verified and sanitized details
+    Report: Emit one diagnostic to stderr
+    Report --> [*]: Exit 1 or 2 for an unknown command
+```
+
+## Error boundaries
+
+1. [error.rs](../src/error.rs) uses `thiserror` for technical descriptions,
+   conversions and sources. Derive `errxiom::Diagnose` on domain enums.
+   Assign an explicit `#[category]` and a stable `#[code]` per variant.
+   Never reuse a published code for a different condition.
+2. Define `#[reason]`, `#[solution]` and `#[details]` on the variant whenever
+   the variant has enough information. Keep advice out of technical Display.
+   Interpolate only reviewed values such as a timeout or a UTF-8 offset.
+   Hidden details are still present in the report and its Debug output. Record the operation at the failure site
+   when a cause alone would be ambiguous.
+3. Propagate `docxiom::Result<T>` with `?`. The library re-exports
+   `docxiom::Diagnose` and `docxiom::Diagnosis`. Call `error.diagnose()`
+   on the outer `DocXiomError` to preserve context and secondary failures.
+   The implementation delegates to domain variants and refines guidance
+   from typed facts. For example, `GitDetail` can refine the reason and
+   solution while `GitError::Command` owns the code.
+4. Render once with `report.verbose(verbose)`. Keep visibility local to the
+   report. A code identifies the failure, independently of the exit status.
+
+| Category | Examples |
 | --- | --- |
-| Absence is normal | `Option<T>` |
-| A lookup can fail or find nothing | `Result<Option<T>, E>` |
-| Success has several outcomes, such as a merge conflict | `Result<Outcome, E>` with named variants |
-| The caller can recover using `ErrorKind` | `io::Result<T>` |
-| Recovery depends on domain-specific facts | `Result<T, DomainError>` with relevant data |
+| IO | `IO-001` directory lookup, `IO-002` Git launch, `IO-003` settings read |
+| CFG | `CFG-001` invalid TOML, `CFG-005` duplicate repository |
+| GIT | `GIT-001` Git ran and reported failure. Match `GitDetail` for recovery. |
+| DOC | `DOC-001` invalid YAML frontmatter |
+| SCAN | `SCAN-002` missing knowledge base |
+| AGENT | `AGENT-002` timeout |
+| CLI | `CLI-001` invalid arguments, `CLI-002` output failure |
 
-Return `Err` for invalid input, inaccessible files, Git failures and broken pipes, even
-when the command must stop. Never use `.ok()` or `unwrap_or_default()` to turn a failed
-scan into an empty result. Check successful outcomes too. A conflict blocks publication.
-
-Reserve `panic!` for broken internal invariants. Prefer types and pattern matching
-over unchecked indexing, such as matching `[path]` for `add`. Both `unwrap()` and
-`expect()` panic on `Err` or `None`. In production, use `expect` only when its message
-explains why success is guaranteed. Failing fast is reasonable during test setup.
-
-See Luis Llamas, [Panic y Result en Rust: gestionar errores con criterio](https://www.luisllamas.es/rust-panic-vs-result/).
-
-## Propagate or recover
-
-**Propagate with `?`.** A missing configuration stops [scan](../src/scan.rs)
-before analysis starts. Use `From` for conversions that need no extra context.
+For example, the same timeout can explain a failed review under different
+commands. The timeout variant already supplies the duration and technical
+details. The caller supplies the action and controls detail visibility.
 
 ```rust
-use docxiom::{analysis, config::DocxiomConfig};
+use docxiom::error::AgentError;
+use errxiom::Diagnose;
 
-fn scan_existing(path: &std::path::Path) -> std::io::Result<String> {
-    let config = DocxiomConfig::read_existing(path)?;
-    analysis::scan(&config, None)
+let report = AgentError::Timeout(30).diagnose()
+    .failure("Could not review the scan");
+assert_eq!(report.code.to_string(), "AGENT-002");
+assert!(!report.to_string().contains("agent::execute"));
+assert!(report.verbose(true).to_string().contains("agent::execute"));
+```
+
+See the [architecture](architecture.md#error-boundaries) and
+[ErrXiom guide](https://github.com/ParriCode/ErrXiom/blob/main/docs/guide.md).
+
+## Choose a contract
+
+- Use `Option<T>` for ordinary absence and `docxiom::Result<Option<T>>` when
+  lookup can fail. An empty repository has no HEAD commit. An unreadable one
+  must stop the scan. Never hide a failed lookup with `.ok()` or a default.
+- Use named outcomes for successful checks that require different actions.
+  A merge conflict still blocks publication.
+- Return `Err` for invalid input, inaccessible files, Git failures and broken
+  pipes. Reserve panics for broken internal invariants. Prefer pattern matching
+  to unchecked indexing. Avoid `unwrap` outside test setup and explain the
+  invariant behind any production `expect`. See [Luis Llamas on panic and Result](https://www.luisllamas.es/rust-panic-vs-result/).
+
+## Preserve causes in the library
+
+`docxiom::Result<T>` carries `DocXiomError`. Use `?` for automatic conversions
+and `map_err` to attach a safe label or retain a specific parser failure.
+This example keeps the UTF-8 offset without copying note contents into the error.
+
+```rust
+use docxiom::error::DocumentError;
+
+fn note_text(path: &std::path::Path, bytes: Vec<u8>) -> docxiom::Result<String> {
+    Ok(String::from_utf8(bytes).map_err(|e| DocumentError::Encoding {
+        path: path.to_owned(),
+        source: e.utf8_error(),
+    })?)
 }
 ```
 
-**Recover with `match`.** Attempt the read directly. For an optional file,
-accept `NotFound` only if a missing parent directory is also acceptable.
+Match `primary()` through context and cleanup wrappers. Use `kind()` for broad
+I/O categories. Keep the outer error for reporting both failures.
 
 ```rust
-use std::{fs, io, path::Path};
+use docxiom::{DocXiomError, error::AgentError};
 
-fn read_override(path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+fn timeout_seconds(error: &DocXiomError) -> Option<u64> {
+    match error.primary() {
+        DocXiomError::Agent(AgentError::Timeout(seconds)) => Some(*seconds),
+        _ => None,
     }
 }
 ```
 
-[Configuration initialization](../src/config.rs) can create a file on `NotFound`
-and read it again on `AlreadyExists`. Propagate permission and TOML errors.
+Recover only from a recognized condition. [Configuration initialization](../src/config.rs)
+may create a missing file and reread it on `AlreadyExists`. Propagate permission
+and decoding failures. Scans always require existing configuration.
 
-**Add context once with `map_err`.** Inside the library, use
-[failure.rs](../src/failure.rs) to preserve the I/O kind and original cause.
+## Add command context once
 
 ```rust
-fn read_note(path: &std::path::Path) -> std::io::Result<String> {
-    std::fs::read_to_string(path)
-        .map_err(|e| crate::failure::with_context(e, "could not read note"))
+use docxiom::{analysis, config::DocxiomConfig, Diagnose};
+
+fn scan_existing(path: &std::path::Path) -> docxiom::Result<String> {
+    let config = DocxiomConfig::read_existing(path)?;
+    analysis::scan(&config, None)
+}
+
+fn report(error: &docxiom::DocXiomError, verbose: bool) {
+    let diagnostic = error.diagnose().failure("Could not complete the scan");
+    docxiom::cli::console::emit(diagnostic, verbose);
 }
 ```
 
-## Report once at the CLI boundary
+[Command dispatch](../src/cli/commands.rs) provides `Cli::failure_action()`.
+[Clap diagnostics](../src/cli/args.rs) handle failures before dispatch.
+The former generic fallback code `CLI-003` is retired and remains reserved.
 
-Libraries return errors. [The CLI](../src/main.rs) decides whether to recover, stop or
-request review. Keep process termination in the entry point.
+Send results through `write_result` after serialization. A failed write may
+leave partial stdout. Send diagnostics to stderr with `tracing`. Use `error!`
+for failure, `warn!` for safe continuation and `debug!` for troubleshooting.
+Exit with 0 for success, 1 for operation failure or 2 for an unknown command.
 
-```rust
-use std::process::ExitCode;
+## Protect state and test recovery
 
-fn report_failure(error: &std::io::Error) -> ExitCode {
-    tracing::error!("{error}");
-    ExitCode::FAILURE
-}
-```
+Validate before mutation. Write and sync a sibling temporary file before
+replacement. Document durability limits. Restore memory on failure and use
+`Secondary` if cleanup or verification also fails. Inspect uncertain writes
+before retrying. Bound retries to transient failures on safe operations.
 
-- Write results to stdout. Validate and serialize TOON before writing. Propagate write
-  errors because the consumer may have received partial output.
-- Send diagnostics to stderr with `tracing`. Use `error!` for failure, `warn!` when safe
-  to continue and `debug!` for optional troubleshooting. Exit with 0 for success,
-  1 for operation failure or 2 for an unknown top-level command.
-- Include the operation, a safe identifier and the cause once. Give advice supported
-  by the cause. For example, “Could not read Guide.md. Permission denied. Check read access.”
-- Bound external messages, escape control characters and omit credentials, private paths,
-  document contents, full commands and raw debug dumps.
-
-## Protect state and check Git results
-
-Validate before mutation. Write replacements to a temporary file on the same filesystem
-and publish only after successful writes. Document durability limits. If rollback or
-cleanup fails, report both failures and the remaining state. Expose cleanup outcomes
-in the error type when they affect recovery. Verify uncertain writes before retrying.
-Limit retries to safe operations with transient failures and cap the attempt count.
-
-`Command::output()?` collects process output. Check each command’s exit status separately.
-Distinguish expected negative answers, unexpected exits, signals and malformed output.
-Keep the operation, status and safe diagnostic detail even with empty stderr.
+Check subprocess status separately from launch. Distinguish expected negative
+answers, signals, malformed output and unexpected exits even with empty stderr.
 Follow the [Git recovery guide](git-integration.md#failure-handling-before-integration).
 
-## Review and test
-
-Document public errors, side effects and retry constraints in [rustdoc](documentation-guidelines.md).
-Pair each recovery test with a nearby failure that must propagate. Use disposable fixtures.
-
-| Layer | Verify |
-| --- | --- |
-| Library | Error kind or variant and underlying cause, including missing versus invalid UTF-8 input |
-| Persistence | Memory, disk and temporary files after write and cleanup failures |
-| CLI | Exit code, stdout, one useful diagnostic on stderr and no sensitive values |
-| External tools | Negative answers, unexpected statuses, empty stderr and invalid output |
-
-Assert behavior and stable message fragments independently of OS wording, locale or ANSI colors.
-Run `cargo fmt --check` and `cargo test`. Verify standalone Markdown examples separately.
+Document failures and side effects in [rustdoc](documentation-guidelines.md).
+Test each recovery alongside a failure that must propagate. Check variants,
+sources, remaining files, memory, exit codes, stdout and a single safe diagnostic.
+Use [the CLI regression tests](../tests/diagnosis.rs) to check section order. Verify that verbose mode adds only safe
+technical details and that normal mode is actionable without them.
+Use disposable fixtures and stable message fragments. Run `cargo fmt --check`
+and `cargo test`. Verify these Markdown examples separately.

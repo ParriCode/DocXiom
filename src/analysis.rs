@@ -1,11 +1,14 @@
 //! Collect committed evidence and rank Markdown notes for human or agent review.
 //! Repository text is untrusted data. A match does not establish a discrepancy.
 
-use crate::{config::DocxiomConfig, failure::with_context, git};
+use crate::{
+    Result,
+    error::{AgentError, AnalysisError, DocumentError, GitError},
+};
+use crate::{config::DocxiomConfig, error::Operation, git};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
     path::{Path, PathBuf},
 };
 use vaultdb_core::{LinkGraph, Record, frontmatter};
@@ -65,27 +68,28 @@ pub struct AnalysisReport {
     /// Number of additional notes.
     pub omitted_documents: usize,
 }
-
-fn head(root: &Path) -> io::Result<String> {
-    git::head_commit(root)?
-        .ok_or_else(|| io::Error::other(format!("no commits in '{}'", root.display())))
+fn encode(value: &impl Serialize) -> Result<String> {
+    serde_toon::to_string(value).map_err(|e| AnalysisError::Toon(Box::new(e)).into())
+}
+fn head(root: &Path) -> Result<String> {
+    git::head_commit(root)?.ok_or(AnalysisError::NoCommits.into())
 }
 
 /// Parse committed Markdown and build one VaultDB graph for this scan.
 ///
 /// # Errors
 /// Returns an error on Git or encoding failures. Malformed frontmatter returns
-/// [`io::ErrorKind::InvalidData`] with the note path and no note contents.
-pub fn load_knowledge_base(root: &Path) -> io::Result<KnowledgeBase> {
+/// [`std::io::ErrorKind::InvalidData`] with the note path and no note contents.
+pub fn load_knowledge_base(root: &Path) -> Result<KnowledgeBase> {
     let tip = head(root)?;
     let mut records = Vec::new();
     for (path, text) in git::markdown_blobs(root, &tip)? {
         let fields = match frontmatter::extract_frontmatter(&text) {
-            Some((yaml, _)) => frontmatter::parse_frontmatter(yaml).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid YAML frontmatter in {path:?}"),
-                )
+            Some((yaml, _)) => frontmatter::parse_frontmatter(yaml).map_err(|source| {
+                DocumentError::Frontmatter {
+                    path: path.clone(),
+                    source: Box::new(source),
+                }
             })?,
             None => BTreeMap::new(),
         };
@@ -103,25 +107,20 @@ pub fn load_knowledge_base(root: &Path) -> io::Result<KnowledgeBase> {
     })
 }
 
-fn coordinate(token: Option<&str>) -> io::Result<usize> {
+fn coordinate(token: Option<&str>) -> Result<usize> {
     token
         .and_then(|s| s.get(1..))
         .and_then(|s| s.split(',').next()?.parse().ok())
-        .ok_or_else(|| io::Error::other("invalid Git hunk header"))
+        .ok_or(GitError::InvalidOutput("invalid Git hunk header").into())
 }
 
 /// Pair patch sections with the ordered NUL-delimited paths, avoiding Git's path quoting.
-fn changed_lines(files: &[PathBuf], patch: &[u8]) -> io::Result<Vec<Change>> {
+fn changed_lines(files: &[PathBuf], patch: &[u8]) -> Result<Vec<Change>> {
     let mut changes = Vec::new();
     let mut file: usize = 0;
     let (mut old, mut new) = (0, 0);
     let mut hunk = false;
-    let text = std::str::from_utf8(patch).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Git patch is not valid UTF-8 at byte {}", e.valid_up_to()),
-        )
-    })?;
+    let text = std::str::from_utf8(patch).map_err(AnalysisError::PatchEncoding)?;
     for line in text.lines() {
         if line.starts_with("diff --git ") {
             file += 1;
@@ -150,7 +149,7 @@ fn changed_lines(files: &[PathBuf], patch: &[u8]) -> io::Result<Vec<Change>> {
             };
             files
                 .get(file.saturating_sub(1))
-                .ok_or_else(|| io::Error::other("missing patch path"))?;
+                .ok_or(GitError::InvalidOutput("missing patch path"))?;
             changes.push(Change {
                 file,
                 op,
@@ -160,7 +159,7 @@ fn changed_lines(files: &[PathBuf], patch: &[u8]) -> io::Result<Vec<Change>> {
         }
     }
     if file != files.len() {
-        return Err(io::Error::other("Git patch and file list disagree"));
+        return Err(GitError::InvalidOutput("Git patch and file list disagree").into());
     }
     Ok(changes)
 }
@@ -290,20 +289,17 @@ fn analyze_links(knowledge: &KnowledgeBase, found: &mut BTreeMap<PathBuf, Eviden
 ///
 /// # Errors
 /// Returns an error if Git cannot read the requested revisions or patch.
-/// Non-UTF-8 filenames and text patches return [`io::ErrorKind::InvalidData`].
+/// Non-UTF-8 filenames and text patches return [`std::io::ErrorKind::InvalidData`].
 pub fn build_report(
     knowledge: &KnowledgeBase,
     repo: &crate::config::Repository,
     since: Option<&str>,
-) -> io::Result<AnalysisReport> {
+) -> Result<AnalysisReport> {
     let root = &repo.path;
     let tip = head(root)?;
     let (base, files, patch) = git::scan_diff(root, &tip, since)?;
     if files.iter().any(|path| path.to_str().is_none()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "changed file path is not valid UTF-8",
-        ));
+        return Err(AnalysisError::PathEncoding.into());
     }
     let mut changes = changed_lines(&files, &patch)?;
     let refs = extract_references(&changes);
@@ -366,36 +362,38 @@ pub struct ScanReport {
 /// # Errors
 /// Returns an error for incomplete configuration, unreadable snapshots or
 /// a serialization failure. No partial payload is returned.
-pub fn scan(config: &DocxiomConfig, since: Option<&str>) -> io::Result<String> {
-    serde_toon::to_string(&report(config, since)?).map_err(io::Error::other)
+pub fn scan(config: &DocxiomConfig, since: Option<&str>) -> Result<String> {
+    encode(&report(config, since)?)
 }
 
 /// Collect structured evidence for display without serializing it.
 ///
 /// # Errors
 /// Returns configuration or snapshot errors as described in [`scan`].
-pub fn report(config: &DocxiomConfig, since: Option<&str>) -> io::Result<ScanReport> {
+pub fn report(config: &DocxiomConfig, since: Option<&str>) -> Result<ScanReport> {
     prepare(config, since).map(|(_, report)| report)
 }
 
-fn prepare(config: &DocxiomConfig, since: Option<&str>) -> io::Result<(KnowledgeBase, ScanReport)> {
+fn prepare(config: &DocxiomConfig, since: Option<&str>) -> Result<(KnowledgeBase, ScanReport)> {
     let vault = config
         .git_knowledge_database
         .as_deref()
-        .ok_or_else(|| io::Error::other("select a knowledge repository with set <PATH>"))?;
+        .ok_or(AnalysisError::MissingKnowledgeBase)?;
     if config.git_repositories.is_empty() {
-        return Err(io::Error::other("register a source with add <PATH>"));
+        return Err(AnalysisError::MissingSources.into());
     }
     let knowledge =
-        load_knowledge_base(vault).map_err(|e| with_context(e, "could not load knowledge base"))?;
+        load_knowledge_base(vault).map_err(|e| crate::DocXiomError::Knowledge(Box::new(e)))?;
     let sources = config
         .git_repositories
         .iter()
         .map(|repo| {
-            build_report(&knowledge, repo, since)
-                .map_err(|e| with_context(e, format!("could not analyze source {:?}", repo.name)))
+            build_report(&knowledge, repo, since).map_err(|e| crate::DocXiomError::Source {
+                name: repo.name.clone(),
+                source: Box::new(e),
+            })
         })
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?;
     let context = ScanReport {
         knowledge_commit: knowledge.tip.clone(),
         sources,
@@ -412,31 +410,25 @@ fn prepare(config: &DocxiomConfig, since: Option<&str>) -> io::Result<(Knowledge
 /// # Errors
 /// Propagates scan, workspace, serialization and agent failures.
 #[cfg(unix)]
-pub fn review(config: &DocxiomConfig, since: Option<&str>) -> io::Result<String> {
+pub fn review(config: &DocxiomConfig, since: Option<&str>) -> Result<String> {
     use std::fs;
     let settings = config
         .agent
         .as_ref()
         .filter(|a| !a.script.as_os_str().is_empty())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "configure a script with agent script <PATH> before scan --agent",
-            )
-        })?;
+        .ok_or(AgentError::MissingScript)?;
     let (knowledge, context) = prepare(config, since)?;
     if context.sources.iter().all(|source| source.files.is_empty()) {
         return Ok("No committed changes to review.".into());
     }
-    let toon = serde_toon::to_string(&context).map_err(io::Error::other)?;
+    let toon = encode(&context)?;
     let selected: BTreeSet<_> = context
         .sources
         .iter()
         .flat_map(|source| &source.documents)
         .map(|note| Path::new(&note.document))
         .collect();
-    let workspace =
-        tempfile::tempdir().map_err(|e| with_context(e, "cannot create review workspace"))?;
+    let workspace = tempfile::tempdir().map_err(|e| Operation::Workspace.failed(e))?;
     let result = (|| {
         // Generated names keep repository paths and AGENTS.md out of policy discovery.
         let mut index = BTreeMap::new();
@@ -446,28 +438,25 @@ pub fn review(config: &DocxiomConfig, since: Option<&str>) -> io::Result<String>
                 let text = note
                     .raw_content
                     .as_deref()
-                    .ok_or_else(|| io::Error::other("missing committed note text"))?;
+                    .ok_or(AnalysisError::MissingNote)?;
                 fs::write(workspace.path().join(&name), text)
-                    .map_err(|e| with_context(e, "cannot prepare review note"))?;
+                    .map_err(|e| Operation::Workspace.failed(e))?;
                 index.insert(name, &note.path);
             }
         }
-        let mapping = serde_toon::to_string(&index).map_err(io::Error::other)?;
+        let mapping = encode(&index)?;
         fs::write(workspace.path().join("index.toon"), mapping)
-            .map_err(|e| with_context(e, "cannot prepare review index"))?;
+            .map_err(|e| Operation::Workspace.failed(e))?;
         let response = crate::agent::execute(settings, workspace.path(), &toon)?;
         if response.output.trim().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "agent returned an empty review",
-            ));
+            return Err(AgentError::EmptyReview.into());
         }
         Ok(response.output)
     })();
     match (result, workspace.close()) {
         (result, Ok(())) => result,
-        (Ok(_), Err(e)) => Err(with_context(e, "cannot remove review workspace")),
-        (Err(e), Err(cleanup)) => Err(crate::failure::with_secondary(
+        (Ok(_), Err(e)) => Err(crate::error::Operation::Cleanup.failed(e)),
+        (Err(e), Err(cleanup)) => Err(crate::error::with_secondary(
             e,
             "cannot remove review workspace",
             cleanup,

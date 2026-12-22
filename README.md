@@ -120,6 +120,14 @@ Diagnostics go to stderr; help and lists go to stdout. Configuration writes
 replace the file and do not preserve TOML comments. Concurrent CLI writers are
 not supported.
 
+## Understanding failures
+
+An [ErrXiom diagnostic](docs/error-handling.md) gives a stable code, the failed
+action, a reason and a suggested fix. For example, `IO-001` means DocXiom could
+not resolve the repository directory. Use `DocXiom -v add <PATH>` or
+`DocXiom scan --verbose` for technical details on stderr. Verbosity leaves
+successful output unchanged.
+
 ## Reading a scan
 
 Run `scan` after registering a vault and at least one source. Each source HEAD
