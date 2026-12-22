@@ -109,12 +109,17 @@ echo "Review completed"
         "#!/bin/sh\ncat >/dev/null\necho private_marker >&2\nexit 127\n",
     )
     .unwrap();
-    let failed = cli(&["scan", "--agent"]);
+    let normal = cli(&["scan", "--agent"]);
+    let plain = String::from_utf8(normal.stderr).unwrap();
+    assert!(plain.contains("[AGENT-001]") && plain.contains("PATH"));
+    assert!(!plain.contains("127") && !plain.contains("private_marker"));
+    let failed = cli(&["scan", "--agent", "-v"]);
     assert_eq!(failed.status.code(), Some(1));
     assert!(failed.stdout.is_empty());
     let log = String::from_utf8_lossy(&failed.stderr);
     assert!(log.contains("127") && log.contains("PATH"));
-    assert_eq!(log.matches("agent failed").count(), 1);
+    assert_eq!(log.matches("AGENT-001").count(), 1);
+    assert_eq!(log.matches("Could not review the scan").count(), 1);
     assert!(!log.contains("private_marker"));
 }
 #[test]
@@ -204,7 +209,7 @@ fn scan_ranks_notes_from_commits_and_ignores_pending_edits() {
     assert!(!invalid.status.success() && invalid.stdout.is_empty());
     let diagnostic = String::from_utf8_lossy(&invalid.stderr);
     assert!(diagnostic.contains("backend"), "{diagnostic}");
-    assert_eq!(diagnostic.matches("scan failed").count(), 1);
+    assert_eq!(diagnostic.matches("Could not complete the scan").count(), 1);
     fs::write(source.join("login.rs"), "Redis\n".repeat(55)).unwrap();
     commit(&source);
     let long = scan();
@@ -253,6 +258,8 @@ fn malformed_configuration_reports_location_without_echoing_input() {
         log.contains("invalid TOML") && log.contains("line 2"),
         "{log}"
     );
+    assert_eq!(log.matches("Could not complete the scan").count(), 1);
+    assert_eq!(log.matches("invalid TOML").count(), 1);
     assert!(!log.contains("private_marker"));
 }
 
@@ -272,8 +279,26 @@ fn invalid_frontmatter_identifies_the_note_without_printing_its_contents() {
         panic!("invalid frontmatter should fail the scan");
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    let docxiom::DocXiomError::Document(docxiom::error::DocumentError::Frontmatter {
+        path, ..
+    }) = error.primary()
+    else {
+        panic!("expected a VaultDB parsing failure")
+    };
+    assert_eq!(path, std::path::Path::new("Guide.md"));
+    assert!(
+        std::error::Error::source(error.primary())
+            .and_then(|e| e.source())
+            .is_some_and(|e| e.is::<Box<vaultdb_core::VaultdbError>>())
+    );
     assert!(error.to_string().contains("Guide.md"));
     assert!(!error.to_string().contains("private_marker"));
+    let report = docxiom::Diagnose::diagnose(&error).failure("Could not complete the scan");
+    assert!(report.to_string().contains("Guide.md"));
+    assert!(!report.to_string().contains("VaultDB"));
+    let verbose = format!("{report:#}");
+    assert!(verbose.contains("DOC-001") && verbose.contains("VaultDB"));
+    assert!(!verbose.contains("private_marker"));
 }
 
 #[test]

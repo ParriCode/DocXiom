@@ -1,6 +1,6 @@
 //! Validate the Clap schema independently of command execution.
 use clap::{CommandFactory, Parser};
-use docxiom::args::{AgentCommands, Cli, Commands};
+use docxiom::cli::{AgentCommands, Cli, Commands};
 
 #[test]
 fn scan_accepts_a_revision_with_one_output_mode() {

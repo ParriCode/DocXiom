@@ -136,6 +136,10 @@ fn recheck_detects_moved_branch_even_with_identical_content() {
 fn missing_revisions_and_options_are_errors() {
     let repo = Repo::new();
     repo.commit("base");
+    let error = git::changed_files(&repo.0, "missing", "HEAD").unwrap_err();
+    assert!(
+        matches!(error.primary(),docxiom::DocXiomError::Git(docxiom::error::GitError::Command{operation,status,..}) if operation=="rev-parse" && !status.success())
+    );
     for bad in ["missing", "--all", "HEAD:note.md"] {
         assert!(git::pending_commits(&repo.0, "main", bad).is_err());
         assert!(git::changed_files(&repo.0, bad, "HEAD").is_err());

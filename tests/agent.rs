@@ -178,11 +178,10 @@ fn rejects_failed_and_malformed_output() {
     let f = Fixture::new();
     let err = agent::execute(&f.script("echo private_marker >&2; exit 7"), &f.0, "").unwrap_err();
     assert!(err.to_string().contains('7') && !err.to_string().contains("private_marker"));
-    let failed = err
-        .get_ref()
-        .unwrap()
-        .downcast_ref::<agent::AgentFailure>()
-        .unwrap();
+    let docxiom::DocXiomError::Agent(docxiom::error::AgentError::Failed(failed)) = err.primary()
+    else {
+        panic!("expected failed script exit")
+    };
     assert_eq!(failed.status.code(), Some(7));
     assert_eq!(failed.stderr, b"private_marker\n");
     assert!(!format!("{err:?}").contains("private_marker"));
@@ -199,6 +198,10 @@ fn deadline_covers_blocked_input_and_child_processes() {
     cfg.timeout = 1;
     let start = Instant::now();
     let err = agent::execute(&cfg, &f.0, &"x".repeat(1024 * 1024)).unwrap_err();
+    assert!(matches!(
+        err.primary(),
+        docxiom::DocXiomError::Agent(docxiom::error::AgentError::Timeout(1))
+    ));
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     assert!(start.elapsed() < Duration::from_secs(5));
 }
