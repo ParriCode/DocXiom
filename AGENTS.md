@@ -4,13 +4,16 @@ DocXiom aims to keep an existing Markdown knowledge base in sync with one or mor
 
 ## Start with the relevant files
 
+**Mandatory before writing or reviewing Rust** — Read [Error handling in DocXiom](docs/error-handling.md) in full. Apply the [required CLI diagnostic](docs/error-handling.md#required-cli-diagnostic) to every new or changed failure path. Check the [review criteria](#error-handling-and-review) before declaring the task complete.
+
 Read the [architecture guide](docs/architecture.md) before changing module boundaries, Git inspection, scan transitions or agent context. Keep the guide and README diagram consistent when the workflow changes.
 
 Run `git status --short --branch` and preserve local work. Read the row relevant to the task and its tests first. Expand the search only when a dependency or failing check requires it. Skip generated files, private configuration and unrelated repositories.
 
 | Task | Start here | Current behavior |
 | --- | --- | --- |
-| Build and dependencies | [Cargo.toml](Cargo.toml), [src/lib.rs](src/lib.rs) | One Rust 2024 package, `DocXiom`. The library exports `agent`, `analysis`, `config` and `git`. |
+| Build and dependencies | [Cargo.toml](Cargo.toml), [src/lib.rs](src/lib.rs) | One Rust 2024 package, `DocXiom`. The library exports `agent`, `analysis`, `args`, `cli`, `config`, `error` and `git`. |
+| Error handling | [error.rs](src/error.rs), [architecture](docs/architecture.md#error-boundaries), [examples](docs/error-handling.md) | Typed errors with `thiserror` and [ErrXiom](https://github.com/ParriCode/ErrXiom) delegation on `DocXiomError`. Check [diagnostic tests](tests/diagnosis.rs). |
 | External agent | [src/agent.rs](src/agent.rs), [scripts/codex.sh](scripts/codex.sh), [tests/agent.rs](tests/agent.rs) | Unix script execution. Build the prompt in Rust, mark TOON as untrusted and keep scripts provider-specific. Follow the [script contract](docs/architecture.md#external-agent). |
 | Deterministic analysis | [src/analysis.rs](src/analysis.rs), [tests/analysis.rs](tests/analysis.rs) | Committed Git snapshots, VaultDB graph, ranked evidence and TOON serialization. |
 | CLI | [src/main.rs](src/main.rs) | `add <PATH>` registers a source, `set <PATH>` selects the knowledge repository, `list` shows configuration, and `help`, `-h`, `--help` or no arguments show help. |
@@ -18,7 +21,7 @@ Run `git status --short --branch` and preserve local work. Read the row relevant
 | Configuration behavior | [tests/config.rs](tests/config.rs) | Integration tests cover initialization, invalid input, round trips, switching the knowledge repository and rollback after a failed save. |
 | Git inspection | [Git API](src/git/mod.rs), [tests/git.rs](tests/git.rs) | Worktree inspection, committed changes and revision checks. Configuration uses the shared root resolver. |
 | Git writes | [write.rs](src/git/write.rs), [tests/git_write.rs](tests/git_write.rs) | Local branches, agent worktrees, selected commits and guarded fast-forwards. Review the [write contracts](docs/git-integration.md#write-contracts). |
-| Scan orchestration | [Architecture](docs/architecture.md) | [src/scan.rs](src/scan.rs) handles `scan [--since REV] [--pretty / --toon / --agent]`. [console.rs](src/console.rs) renders terminal reports. Preserve raw TOON when piped. Only `integrate` and `run` remain previews. |
+| Scan orchestration | [Architecture](docs/architecture.md) | [src/scan.rs](src/scan.rs) handles `scan [--since REV] [--pretty / --toon / --agent]`. [console.rs](src/cli/console.rs) renders terminal reports. Preserve raw TOON when piped. Only `integrate` and `run` remain previews. |
 
 Use **DocXiom** throughout the project. Check command dispatch and the manifest before documenting a command.
 
@@ -29,17 +32,24 @@ Use **DocXiom** throughout the project. Check command dispatch and the manifest 
 - The CLI resolves `.docxiom/config.toml` relative to the process working directory. Configuration commands may create it. Keep `scan` read-only with `read_existing`. Use a temporary working directory and disposable Git repositories for examples and tests.
 - `DocxiomConfig::instance()` caches initialization, including failures, in a process-wide `OnceLock`. Use `load_config(path)` for independent test fixtures.
 - Validate the complete repository list before separating the knowledge base. Reject ambiguous roles without rewriting the file. Hold the write lock across validation, mutation and persistence. Restore the previous in-memory state if saving fails. The lock only coordinates threads in one process.
-- Keep startup and exit codes in `main.rs`, Clap definitions in [args.rs](src/args.rs), dispatch in [cli.rs](src/cli.rs) and business logic in library modules. Test parsing in [tests/args.rs](tests/args.rs). Use `tracing` on stderr and `write_result` on stdout.
+- Keep startup and exit codes in `main.rs`, Clap definitions in [args.rs](src/cli/args.rs), dispatch in [commands.rs](src/cli/commands.rs) and business logic in library modules. Test parsing in [tests/args.rs](tests/args.rs). Use `tracing` on stderr and `write_result` on stdout.
 
 ## Error handling and review
 
-Read and apply [Error handling in DocXiom](docs/error-handling.md) before writing or reviewing Rust.
+Treat the user-facing diagnostic as part of the command contract. A correctly propagated error alone is insufficient.
+
+**Use ErrXiom for every CLI failure.** Derive `Diagnose` alongside `thiserror::Error` on new domain enums. Assign stable categories and codes, reasons and solutions in [error.rs](src/error.rs). Keep typed causes and command intent separate. Put safe technical facts in `#[details]` on the variant. Delegate through `DocXiomError::diagnose()`, preserving safe labels and secondary failures. Add the action from `Cli::failure_action()` at the CLI boundary and render once using `console::emit`. Never interpolate unreviewed sources or expose a complete error chain, even in verbose mode. Test the public code, recovery advice and privacy in [tests/diagnosis.rs](tests/diagnosis.rs).
+
+1. **ERROR** — Name the user action that failed.
+2. **Reason** — Explain why in plain language. Identify invalid input only when the evidence supports it. Distinguish a missing directory from a missing executable even when both return `NotFound`.
+3. **Solution** — Give a concrete, safe next step. Describe partial changes or uncertain state before suggesting a retry.
+4. **Technical details** — Reserve verified implementation details for `-v` / `--verbose`. The first three sections must stand on their own. Protect sensitive data in both modes.
 
 - Return `Result` for failures involving user input, files, Git or external tools. Reserve panics for broken internal invariants. Avoid unchecked indexing and `unwrap()` on external data. Justify any production `expect()` with the invariant that guarantees success.
 - Propagate with `?`. Use `match` for specific recovery actions and `map_err` to add safe context while preserving the cause. Never turn a failed lookup into an empty scan.
-- Use [failure.rs](src/failure.rs) to preserve I/O error kinds and secondary failures. Follow [Git recovery guidance](docs/git-integration.md#failure-handling-before-integration) for partial writes, worktrees and invalid scan input.
-- Report each failure once at the CLI boundary. Keep private input out of diagnostics. Preserve exit codes 0 for success, 1 for operation failures and 2 for unknown commands.
-- Test each recovery path alongside a failure that must propagate. Check the error kind, remaining side effects and relevant CLI output in `tests/`.
+- Use [error.rs](src/error.rs) and `docxiom::Result<T>` in the library. Match `primary()` for domain decisions and `kind()` for I/O categories. Preserve original causes and secondary failures. Follow [Git recovery guidance](docs/git-integration.md#failure-handling-before-integration) for partial writes, worktrees and invalid scan input.
+- Propagate `docxiom::Result` with `?` through dispatch. Keep the typed error until rendering. Report each failure once at the CLI boundary. Never print complete cause chains or debug dumps because parser errors can quote input. Keep private input out of diagnostics. Preserve exit codes 0 for success, 1 for operation failures and 2 for unknown commands.
+- Test each recovery path alongside a failure that must propagate. In `tests/`, check the error kind, side effects, exit code, stdout and one actionable stderr diagnostic. Verify section order, privacy and the separation of normal and verbose output for both flag positions. Flag missing coverage in review.
 
 ## Git integration — planned
 
