@@ -76,14 +76,15 @@ The library returns [`docxiom::Result<T>`](../src/error.rs). Its error type,
 | Analysis | Missing input, patch encoding or TOON serialization error |
 | Agent | Timeout, protocol failure or process status with bounded stderr |
 
-A context wrapper identifies the failed stage. A secondary error retains both
-the primary failure and a failed cleanup or recheck. The configuration singleton
-lends its cached error to callers.
+[ErrXiom](https://github.com/ParriCode/ErrXiom) derives `Diagnose` for domain
+errors. Library calls return `docxiom::Result<T>`. Use `ErrorContext` for
+OS operations, scan labels and secondary failures. Inspect `primary()`,
+`kind()` and `cleanup()` before converting a failure to a diagnosis.
 
-[ErrXiom](https://github.com/ParriCode/ErrXiom) derives guidance for domain
-errors. `DocXiomError` implements `Diagnose` and delegates to those errors.
-Its wrappers retain safe context, including a failed cleanup. The CLI and
-library share `docxiom::Result` through dispatch.
+Command handlers return `errxiom::Result<T>` directly. They call `diagnose()`
+on domain results, select fixed CLI entries with `diagnose_as` or `context_as`,
+and classify output failures with `context_by`. The renderer hides captured
+sources even in verbose mode.
 
 [commands.rs](../src/cli/commands.rs) names the action. [args.rs](../src/cli/args.rs)
 handles parser failures. [main.rs](../src/main.rs) chooses the exit code and

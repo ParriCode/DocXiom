@@ -75,25 +75,69 @@ stateDiagram-v2
     Report --> [*]: Exit 1 or 2 for an unknown command
 ```
 
+The application-level flow is:
+
+```mermaid
+flowchart TD
+    A[Operation] --> B{Failed?}
+    B -->|No| C[Result]
+    B -->|Yes| D[Domain error]
+    D --> E{Needs additional context?}
+    E -->|Yes| F[Preserve facts and cause]
+    E -->|No| G[DocXiomError]
+    F --> G
+    G -->|diagnose| H[Diagnosis]
+    H --> I[Command sets action with context]
+    O[Output failure] -->|context_by| H
+    R[Known CLI failure] -->|context_as| H
+    P[Invalid arguments] --> J[diagnose_by selects usage advice]
+    I --> K{Verbose?}
+    J --> K
+    K -->|Yes| L[Include technical details]
+    K -->|No| M[Normal diagnosis]
+    L --> N[Emit once to stderr]
+    M --> N
+```
+
 ## Error boundaries
 
-1. [error.rs](../src/error.rs) uses `thiserror` for technical descriptions,
-   conversions and sources. Derive `errxiom::Diagnose` on domain enums.
-   Assign an explicit `#[category]` and a stable `#[code]` per variant.
-   Never reuse a published code for a different condition.
-2. Define `#[reason]`, `#[solution]` and `#[details]` on the variant whenever
-   the variant has enough information. Keep advice out of technical Display.
-   Interpolate only reviewed values such as a timeout or a UTF-8 offset.
-   Hidden details are still present in the report and its Debug output. Record the operation at the failure site
-   when a cause alone would be ambiguous.
-3. Propagate `docxiom::Result<T>` with `?`. The library re-exports
-   `docxiom::Diagnose` and `docxiom::Diagnosis`. Call `error.diagnose()`
-   on the outer `DocXiomError` to preserve context and secondary failures.
-   The implementation delegates to domain variants and refines guidance
-   from typed facts. For example, `GitDetail` can refine the reason and
-   solution while `GitError::Command` owns the code.
-4. Render once with `report.verbose(verbose)`. Keep visibility local to the
-   report. A code identifies the failure, independently of the exit status.
+1. In [error.rs](../src/error.rs), derive `thiserror::Error` and
+   `errxiom::Diagnose` on domain enums. Give each new failure a stable
+   `#[category]` and `#[code]`. Never reuse a published code. Keep the
+   technical description in `#[error]` and the original cause in `#[source]`.
+2. Define `#[reason]`, `#[solution]` and safe `#[details]` on the variant.
+   Only interpolate reviewed values. Hidden details still exist in memory.
+3. Propagate with `?`. Use `map_err` when the operation changes the advice.
+   `Operation::Directory` and `Operation::Git` distinguish two kinds of
+   missing input. Unclassified I/O falls back to `CLI-004`.
+4. Use `#[from]` and `#[diagnose(transparent)]` on `DocXiomError` to preserve
+   domain guidance through library calls. Complete rollback and cleanup first.
+5. [Commands](../src/cli/commands.rs) return `errxiom::Result<T>`. Apply
+   `.diagnose()?` to a typed library result and `.context(action)` to the
+   resulting diagnosis. Use `.context_as(CliError::CLI_006, action)` for a
+   known completion encoding error, or `.diagnose_as(CliError::CLI_005)`
+   for a poisoned lock when the caller provides the action.
+6. Select guidance dynamically with `.context_by(CliError::output, action)`
+   for stdout failures or `.diagnose_by(invalid_arguments)` for Clap.
+   [main](../src/main.rs) emits one report and chooses the exit code.
+
+### Context and derive limits
+
+ErrXiom generates catalog aliases for unit variants such as
+`CliError::CLI_001`. Transparent variants can override individual messages on
+one forwarded field. Use `ErrorContext` when advice depends on several facts,
+such as the operation and OS error kind. A code lookup borrows a static
+`ErrorCode`. Use `detail_text()` to borrow a report's technical details.
+
+**Keep the captured source private.** The result adapter stores the type and
+`Display` text of the original error. The text may contain paths or user input.
+Apply `.verbose(verbose).source_visible(false)` in that order. Only reviewed
+details may reach stderr. Never log the report with `Debug`. For a diagnosis
+without a source snapshot, call `error.diagnose()` on the borrowed error.
+
+A technical stage label from `with_context` stays private. A scan scope can
+add a validated source name. `with_secondary` keeps the primary code and
+adds recovery advice. Use `cleanup()` to inspect the secondary error.
 
 | Category | Examples |
 | --- | --- |
@@ -105,7 +149,9 @@ stateDiagram-v2
 | AGENT | `AGENT-002` timeout |
 | CLI | `CLI-001` invalid arguments, `CLI-002` output failure |
 
-For example, the same timeout can explain a failed review under different
+### Example
+
+The same timeout can explain a failed review under different
 commands. The timeout variant already supplies the duration and technical
 details. The caller supplies the action and controls detail visibility.
 
@@ -147,6 +193,7 @@ use docxiom::error::DocumentError;
 fn note_text(path: &std::path::Path, bytes: Vec<u8>) -> docxiom::Result<String> {
     Ok(String::from_utf8(bytes).map_err(|e| DocumentError::Encoding {
         path: path.to_owned(),
+        note: String::new(), // Omit the public label for an untrusted path.
         source: e.utf8_error(),
     })?)
 }
@@ -173,20 +220,27 @@ and decoding failures. Scans always require existing configuration.
 ## Add command context once
 
 ```rust
-use docxiom::{analysis, config::DocxiomConfig, Diagnose};
+use docxiom::{analysis, config::DocxiomConfig};
+use errxiom::ResultExt;
 
 fn scan_existing(path: &std::path::Path) -> docxiom::Result<String> {
     let config = DocxiomConfig::read_existing(path)?;
     analysis::scan(&config, None)
 }
 
-fn report(error: &docxiom::DocXiomError, verbose: bool) {
-    let diagnostic = error.diagnose().failure("Could not complete the scan");
-    docxiom::cli::console::emit(diagnostic, verbose);
+fn command(path: &std::path::Path) -> errxiom::Result<()> {
+    let report = scan_existing(path).diagnose()?;
+    docxiom::cli::write_result(format_args!("{report}"))
+}
+
+fn run(path: &std::path::Path, verbose: bool) {
+    if let Err(report) = command(path).context("Could not complete the scan") {
+        docxiom::cli::console::emit(report, verbose);
+    }
 }
 ```
 
-[Command dispatch](../src/cli/commands.rs) provides `Cli::failure_action()`.
+[Command dispatch](../src/cli/commands.rs) sets each action at the call site.
 [Clap diagnostics](../src/cli/args.rs) handle failures before dispatch.
 The former generic fallback code `CLI-003` is retired and remains reserved.
 
@@ -199,7 +253,7 @@ Exit with 0 for success, 1 for operation failure or 2 for an unknown command.
 
 Validate before mutation. Write and sync a sibling temporary file before
 replacement. Document durability limits. Restore memory on failure and use
-`Secondary` if cleanup or verification also fails. Inspect uncertain writes
+`with_secondary` if cleanup or verification also fails. Inspect uncertain writes
 before retrying. Bound retries to transient failures on safe operations.
 
 Check subprocess status separately from launch. Distinguish expected negative
