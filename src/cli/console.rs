@@ -143,7 +143,7 @@ pub fn report(scan: &ScanReport) -> String {
 
 /// Emit one ErrXiom diagnostic on stderr with per-command verbosity.
 pub fn emit(report: errxiom::Diagnosis, verbose: bool) {
-    let rendered = report.verbose(verbose).to_string();
-    // The tracing subscriber already writes the ERROR level.
-    tracing::error!("{}", rendered.strip_prefix("ERROR ").unwrap_or(&rendered));
+    // ErrXiom verbose mode also enables raw Display text, which can include private paths.
+    let report = report.verbose(verbose).source_visible(false);
+    tracing::error!("{}", report.error_label_visible(false));
 }

@@ -109,6 +109,8 @@ fn failed_stdout_write_is_reported_once() {
     let log = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{log}");
     assert_eq!(log.matches("Output may be incomplete").count(), 1);
+    assert!(log.contains("[CLI-002] Could not display command help"));
+    assert!(log.contains("destination is full") && log.contains("Free space"));
     assert!(!log.contains("panicked"));
 }
 

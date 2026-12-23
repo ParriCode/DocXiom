@@ -1,42 +1,14 @@
 //! Dispatch validated Clap commands and write user-facing results.
-use super::args::{AgentCommands, Cli, Commands};
-use super::console;
-use crate::scan;
-use crate::{DocXiomError, Result, config, error::CliError};
+use super::{AgentCommands, Cli, Commands, console};
+use crate::{Diagnose, config, error::CliError, scan};
 use clap::CommandFactory;
+use errxiom::{Result, ResultExt};
 use std::{
     ffi::OsStr,
     io::{self, Write},
     sync::RwLockWriteGuard,
 };
 use tracing::info;
-
-impl Cli {
-    /// Name the user action without including argument values.
-    pub fn failure_action(&self) -> &'static str {
-        match &self.command {
-            Some(Commands::Add { .. }) => "Could not add repository",
-            Some(Commands::Set { .. }) => "Could not select the knowledge base",
-            Some(Commands::List) => "Could not list repositories",
-            Some(Commands::Scan(args)) if args.agent => "Could not review the scan",
-            Some(Commands::Scan(_)) => "Could not complete the scan",
-            Some(Commands::Agent(AgentCommands::Show)) => "Could not show agent settings",
-            Some(Commands::Agent(AgentCommands::Script { .. })) => {
-                "Could not select the agent script"
-            }
-            Some(Commands::Agent(AgentCommands::Timeout { .. })) => {
-                "Could not set the agent timeout"
-            }
-            Some(Commands::Agent(AgentCommands::Instructions(_)) | Commands::Instructions(_)) => {
-                "Could not select agent instructions"
-            }
-            Some(Commands::Completions { .. }) => "Could not generate completions",
-            Some(Commands::Integrate) => "Could not preview integration",
-            Some(Commands::Run) => "Could not preview the schedule",
-            None => "Could not display command help",
-        }
-    }
-}
 
 /// Dispatch exactly one command per invocation.
 ///
@@ -47,42 +19,51 @@ impl Cli {
 /// Propagates configuration, analysis, agent and output failures. Check the
 /// resulting state before retrying a command that may have written data.
 pub fn execute(cli: Cli) -> Result<()> {
-    match cli.command {
-        None => help(),
-        Some(Commands::Add { path }) => {
-            config_writer()?.add_repository(path)?;
+    let Some(command) = cli.command else {
+        return help().context("Could not display command help");
+    };
+    match command {
+        Commands::Add { path } => {
+            config_writer()
+                .and_then(|mut config| config.add_repository(path).diagnose())
+                .context("Could not add repository")?;
             info!("Repository added.");
-            Ok(())
         }
-        Some(Commands::Set { path }) => {
-            if config_writer()?.set_database(path)? {
+        Commands::Set { path } => {
+            if config_writer()
+                .and_then(|mut config| config.set_database(path).diagnose())
+                .context("Could not select the knowledge base")?
+            {
                 info!("Knowledge database set.");
             }
-            Ok(())
         }
-        Some(Commands::List) => list_repositories(),
-        Some(Commands::Scan(args)) => {
-            let context = scan::scan(args)?;
-            write_result(format_args!("{context}"))
+        Commands::List => list_repositories().context("Could not list repositories")?,
+        Commands::Scan(args) => {
+            let action = if args.agent {
+                "Could not review the scan"
+            } else {
+                "Could not complete the scan"
+            };
+            scan::scan(args)
+                .diagnose()
+                .and_then(|report| write_result(format_args!("{report}")))
+                .context(action)?;
         }
-        Some(Commands::Agent(action)) => configure_agent(action),
-        Some(Commands::Instructions(args)) => configure_agent(AgentCommands::Instructions(args)),
-        Some(Commands::Integrate) => {
-            scan::integrate();
-            Ok(())
-        }
-        Some(Commands::Run) => {
-            scan::run();
-            Ok(())
-        }
-        Some(Commands::Completions { shell }) => {
+        Commands::Agent(action) => configure_agent(action)?,
+        Commands::Instructions(args) => configure_agent(AgentCommands::Instructions(args))?,
+        Commands::Integrate => scan::integrate(),
+        Commands::Run => scan::run(),
+        Commands::Completions { shell } => {
             // Generate in memory so stdout failures propagate through write_result.
             let mut output = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "DocXiom", &mut output);
-            let script = String::from_utf8(output).map_err(CliError::Completion)?;
+            let script = String::from_utf8(output)
+                .context_as(CliError::CLI_006, "Could not generate completions")?;
             write_result(format_args!("{}", script.trim_end()))
+                .context("Could not generate completions")?;
         }
     }
+    Ok(())
 }
 
 /// Write top-level help without loading configuration.
@@ -95,25 +76,25 @@ pub fn help() -> Result<()> {
 }
 
 fn config_writer() -> Result<RwLockWriteGuard<'static, config::DocxiomConfig>> {
-    Ok(shared_config()?.write().map_err(|_| CliError::Lock)?)
+    shared_config()?.write().diagnose_as(CliError::CLI_005)
 }
 
 /// Propagate stream failures even when a downstream consumer closes early.
 ///
 /// # Errors
-/// Returns [`CliError::Output`] on a failed write, possibly after partial output.
+/// Returns a `CLI-002` diagnosis on a failed write, possibly after partial output.
 pub fn write_result(result: std::fmt::Arguments<'_>) -> Result<()> {
-    writeln!(io::stdout().lock(), "{result}").map_err(CliError::Output)?;
-    Ok(())
+    writeln!(io::stdout().lock(), "{result}")
+        .context_by(CliError::output, "Could not write the result")
 }
 
 fn shared_config() -> Result<&'static std::sync::RwLock<config::DocxiomConfig>> {
-    config::DocxiomConfig::instance().map_err(DocXiomError::Cached)
+    config::DocxiomConfig::instance().map_err(Diagnose::diagnose)
 }
 
 /// Print registered roots, highlighting the knowledge repository.
 fn list_repositories() -> Result<()> {
-    let config = shared_config()?.read().map_err(|_| CliError::Lock)?;
+    let config = shared_config()?.read().diagnose_as(CliError::CLI_005)?;
     if console::interactive() {
         return write_result(format_args!("{}", console::repositories(&config)));
     }
@@ -131,43 +112,51 @@ fn list_repositories() -> Result<()> {
 /// Inspect or update settings without invoking an agent.
 fn configure_agent(action: AgentCommands) -> Result<()> {
     match action {
-        AgentCommands::Show => {
-            let settings = shared_config()?
-                .read()
-                .map_err(|_| CliError::Lock)?
-                .agent
-                .clone()
-                .unwrap_or_default();
-            let script = if settings.script.as_os_str().is_empty() {
-                "not configured".to_owned()
-            } else {
-                settings.script.display().to_string()
-            };
-            if console::interactive() {
-                return write_result(format_args!(
-                    "{}\n  Script         {}\n  Instructions   {}\n  Timeout        {} s",
-                    console::heading("Agent settings"),
-                    console::safe(&script),
-                    console::safe(&settings.instructions.display().to_string()),
-                    settings.timeout
-                ));
-            }
-            write_result(format_args!(
-                "Script: {script}\nInstructions: {}\nTimeout: {} s",
-                settings.instructions.display(),
-                settings.timeout
-            ))
+        AgentCommands::Show => show_agent().context("Could not show agent settings"),
+        AgentCommands::Script { path } => {
+            save_option("script", path.as_os_str()).context("Could not select the agent script")
         }
-        AgentCommands::Script { path } => save_option("script", path.as_os_str()),
-        AgentCommands::Instructions(args) => save_option("instructions", args.path.as_os_str()),
+        AgentCommands::Instructions(args) => save_option("instructions", args.path.as_os_str())
+            .context("Could not select agent instructions"),
         AgentCommands::Timeout { seconds } => {
             save_option("timeout", OsStr::new(&seconds.to_string()))
+                .context("Could not set the agent timeout")
         }
     }
 }
 
+fn show_agent() -> Result<()> {
+    let settings = shared_config()?
+        .read()
+        .diagnose_as(CliError::CLI_005)?
+        .agent
+        .clone()
+        .unwrap_or_default();
+    let script = if settings.script.as_os_str().is_empty() {
+        "not configured".to_owned()
+    } else {
+        settings.script.display().to_string()
+    };
+    if console::interactive() {
+        return write_result(format_args!(
+            "{}\n  Script         {}\n  Instructions   {}\n  Timeout        {} s",
+            console::heading("Agent settings"),
+            console::safe(&script),
+            console::safe(&settings.instructions.display().to_string()),
+            settings.timeout
+        ));
+    }
+    write_result(format_args!(
+        "Script: {script}\nInstructions: {}\nTimeout: {} s",
+        settings.instructions.display(),
+        settings.timeout
+    ))
+}
+
 fn save_option(option: &str, value: &OsStr) -> Result<()> {
-    config_writer()?.set_agent_option(option, value)?;
+    config_writer()?
+        .set_agent_option(option, value)
+        .diagnose()?;
     info!("Agent settings saved.");
     Ok(())
 }

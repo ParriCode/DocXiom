@@ -18,10 +18,17 @@ use thiserror::Error;
 /// Result of a library operation.
 pub type Result<T> = std::result::Result<T, DocXiomError>;
 
-/// Failures specific to command execution and presentation.
+/// Command failures and delegated library errors.
+///
+/// `?` wraps a [`DocXiomError`] in [`Self::Library`]. ErrXiom forwards the
+/// complete diagnosis while `Error::source` retains the domain error.
 #[derive(Debug, Error, Diagnose)]
 #[category("CLI")]
 pub enum CliError {
+    /// Preserve the underlying domain code and report across command dispatch.
+    #[diagnose(transparent)]
+    #[error("{0}")]
+    Library(#[from] DocXiomError),
     /// Clap rejected the command before dispatch. The parser supplies usage guidance.
     #[code(1)]
     #[error("invalid arguments")]
@@ -29,17 +36,13 @@ pub enum CliError {
     /// Writing stdout failed. The consumer may already have received partial output.
     #[code(2)]
     #[error("stdout write failed")]
-    #[details("stdout")]
+    #[details("{details}")]
     #[reason("Writing the result failed. Output may be incomplete.")]
     #[solution("Check that the destination has space and the receiving program is still reading.")]
-    Output(#[source] io::Error),
-    /// Fallback guidance for I/O failures without a more specific operation.
-    #[code(4)]
-    #[error("I/O failure")]
-    #[details("I/O")]
-    #[reason("A file or stream could not be accessed.")]
-    #[solution("Check file access and available storage.")]
-    Access,
+    Output {
+        /// Safe stream label and OS facts.
+        details: String,
+    },
     /// A panic poisoned the configuration lock. Check persisted state before retrying.
     #[code(5)]
     #[error("configuration lock poisoned")]
@@ -53,7 +56,26 @@ pub enum CliError {
     #[reason("The generated completion script is not valid UTF-8.")]
     #[solution("Check the selected shell and report the failure with the DocXiom version.")]
     #[details("Clap · completion generation")]
-    Completion(#[source] std::string::FromUtf8Error),
+    Completion,
+}
+
+impl CliError {
+    /// Select recovery advice for stdout without exposing the OS message.
+    pub fn output(source: &io::Error) -> Diagnosis {
+        let report = Self::Output {
+            details: os_details("stdout", source),
+        }
+        .diagnose();
+        match source.kind() {
+            ErrorKind::StorageFull => report
+                .reason("The output destination is full. Output may be incomplete.")
+                .solution("Free space or choose another output destination."),
+            ErrorKind::BrokenPipe => report
+                .reason("The receiving program closed the pipe. Output may be incomplete.")
+                .solution("Check the receiving program or redirect the result to a file."),
+            _ => report,
+        }
+    }
 }
 
 /// Use [`Diagnose::diagnose`] to obtain safe guidance without consuming the error.
@@ -67,73 +89,110 @@ pub enum CliError {
 /// ```
 ///
 /// Match [`Self::primary`] to decide how to recover, retaining the outer error for reporting.
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Diagnose)]
+#[error("{0}")]
+#[diagnose(transparent)]
+#[category("CLI")]
 pub enum DocXiomError {
-    /// Borrow the original initialization failure held by the configuration singleton.
-    #[error("{0}")]
-    Cached(#[source] &'static Self),
-    /// Command parsing, presentation or shared settings access failed.
-    #[error("{0}")]
-    Cli(#[from] CliError),
-    /// An I/O error propagated without an operation label. Inspect its original kind.
-    #[error("{0}")]
+    /// An unclassified OS failure. Never interpolate arbitrary OS error text.
+    #[code(4)]
+    #[details("I/O")]
+    #[reason("A file or stream could not be accessed.")]
+    #[solution("Check file access and available storage.")]
     Io(#[from] io::Error),
     /// The settings could not be loaded, validated or persisted.
-    #[error("{0}")]
     Config(#[from] ConfigError),
     /// A repository precondition or Git subprocess failed.
-    #[error("{0}")]
     Git(#[from] GitError),
     /// An agent setting, process or response failed validation.
-    #[error("{0}")]
     Agent(#[from] AgentError),
     /// A committed Markdown path, body or header could not be decoded.
-    #[error("{0}")]
     Document(#[from] DocumentError),
     /// The scan could not collect evidence or encode the report.
-    #[error("{0}")]
     Analysis(#[from] AnalysisError),
-    /// A failed filesystem or process operation with its original OS cause.
-    #[error("{operation}: {source}")]
-    Operation {
-        /// Stage that determines how to interpret the OS failure.
-        operation: Operation,
-        /// Original OS failure, including its error kind and any platform code.
-        #[source]
-        source: io::Error,
-    },
-    /// Loading the knowledge snapshot failed before source analysis.
-    #[error("could not load knowledge base: {0}")]
-    Knowledge(#[source] Box<Self>),
-    /// A configured source failed during analysis.
-    #[error("could not analyze source {name:?}: {source}")]
-    Source {
-        /// Configured display name. Only short, validated labels reach the diagnosis.
-        name: String,
-        /// Failure from this source, retained for recovery.
-        #[source]
-        source: Box<Self>,
-    },
-    /// A safe operation label around the original error.
-    #[error("{context}: {source}")]
-    Context {
-        /// Technical operation label. The reporter omits it from public guidance.
-        context: String,
-        /// Wrapped failure whose code and guidance are preserved.
-        #[source]
-        source: Box<Self>,
-    },
-    /// Cleanup or verification also failed. Inspect both fields before retrying.
-    #[error("{source}. {context}: {cleanup}")]
-    Secondary {
-        /// Initial failure that determines the diagnostic code and I/O kind.
-        #[source]
-        source: Box<Self>,
-        /// Technical label for the unsuccessful follow-up operation.
-        context: &'static str,
-        /// Additional failure to inspect separately from the primary source chain.
-        cleanup: Box<Self>,
-    },
+    /// Additional facts about the operation, kept until the caller requests a diagnosis.
+    Context(#[from] ErrorContext),
+}
+
+/// A typed cause with enough context to choose recovery and explain the failure.
+/// Inspect [`DocXiomError::primary`] and [`DocXiomError::cleanup`] before retrying.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct ErrorContext(#[source] Cause);
+
+// Only Scope contains a validated public label. Stage and Secondary can
+// contain private paths and must stay out of user-facing diagnostics.
+#[derive(Debug, Error)]
+#[error("{0}: {1}")]
+enum Cause {
+    Stage(String, #[source] Box<DocXiomError>),
+    Scope(String, #[source] Box<DocXiomError>),
+    Operation(Operation, #[source] Box<DocXiomError>),
+    #[error("{0}. {1}: {2}")]
+    Secondary(#[source] Box<DocXiomError>, &'static str, Box<DocXiomError>),
+}
+
+impl ErrorContext {
+    fn inner(&self) -> &DocXiomError {
+        match &self.0 {
+            Cause::Stage(_, e)
+            | Cause::Scope(_, e)
+            | Cause::Operation(_, e)
+            | Cause::Secondary(e, ..) => e,
+        }
+    }
+}
+
+// ErrXiom assembles the report on demand. A code lookup never formats text.
+impl Diagnose for ErrorContext {
+    fn code(&self) -> &'static ErrorCode {
+        match &self.0 {
+            Cause::Operation(op, _) => op.code(),
+            _ => self.inner().code(),
+        }
+    }
+
+    fn reason(&self) -> Option<Cow<'static, str>> {
+        self.diagnose().reason
+    }
+
+    fn solution(&self) -> Option<Cow<'static, str>> {
+        self.diagnose().solution
+    }
+
+    fn details(&self) -> Option<String> {
+        self.diagnose().technical?.details.map(String::from)
+    }
+
+    fn diagnose(&self) -> Diagnosis {
+        match &self.0 {
+            Cause::Stage(..) => self.inner().diagnose(),
+            Cause::Operation(op, e) => op.guidance(e),
+            Cause::Scope(scope, e) => {
+                let mut report = e.diagnose();
+                report.reason = report
+                    .reason
+                    .map(|reason| format!("{scope}: {reason}").into());
+                report
+            }
+            Cause::Secondary(e, _, cleanup) => {
+                let report = e.diagnose();
+                let reason = report.reason.as_deref().unwrap_or("The operation failed.");
+                let reason = format!(
+                    "{reason} Cleanup or verification also failed. The remaining state is uncertain."
+                );
+                let details = format!(
+                    "{} · Secondary failure: {:?}",
+                    report.detail_text().unwrap_or_default(),
+                    cleanup.kind()
+                );
+                report
+                    .reason(reason)
+                    .details(details)
+                    .solution("Inspect the affected files and temporary workspace before retrying.")
+            }
+        }
+    }
 }
 
 /// Operations whose recovery depends on what the OS was asked to do.
@@ -214,10 +273,49 @@ pub enum Operation {
 
 impl Operation {
     /// Bind the OS cause to its operation without changing its error kind.
-    pub(crate) fn failed(self, source: io::Error) -> DocXiomError {
-        DocXiomError::Operation {
-            operation: self,
-            source,
+    pub fn failed(self, source: io::Error) -> DocXiomError {
+        ErrorContext(Cause::Operation(self, Box::new(source.into()))).into()
+    }
+
+    // Override only the advice that depends on the OS cause.
+    fn guidance(&self, cause: &DocXiomError) -> Diagnosis {
+        use Operation::*;
+        let DocXiomError::Io(source) = cause else {
+            return self.diagnose();
+        };
+        let report = self.diagnose();
+        let stage = match (self, source.kind()) {
+            (Directory(_), ErrorKind::NotADirectory) => "Filesystem · directory validation",
+            _ => report.detail_text().unwrap_or("I/O"),
+        };
+        let details = os_details(stage, source);
+        let report = report.details(details);
+        match (self, source.kind()) {
+            (Directory(_), ErrorKind::NotFound) => report
+                .reason("The specified directory does not exist.")
+                .solution("Check the directory name. For a relative path, check which directory you ran DocXiom from."),
+            (Directory(_), ErrorKind::PermissionDenied) => report
+                .reason("You do not have access to the repository directory.")
+                .solution("Check access permissions for the directory and its parents."),
+            (Directory(_), ErrorKind::NotADirectory) => report
+                .reason("Part of the path is a file.")
+                .solution("Choose a directory inside the project."),
+            (Git(_), ErrorKind::NotFound) => report
+                .reason("The required Git executable could not be found.")
+                .solution("Check that Git is installed and available on PATH."),
+            (ReadSettings(_), ErrorKind::NotFound) => report
+                .reason("No settings file was found in the current directory.")
+                .solution("Run DocXiom from your configured directory or start with DocXiom set <PATH>."),
+            (ReadSettings(_), ErrorKind::InvalidData) => report
+                .reason("The settings file is not valid UTF-8.")
+                .solution("Save .docxiom/config.toml as UTF-8."),
+            (SaveSettings(..), ErrorKind::AlreadyExists) => report
+                .reason("A temporary settings file already exists.")
+                .solution("Check for another writer or an interrupted save before changing .docxiom/config.toml.tmp."),
+            (AgentFile, ErrorKind::NotFound) => report.reason("The selected agent file does not exist."),
+            (Script, ErrorKind::NotFound) => report.reason("The script or its interpreter could not be found."),
+            (_, ErrorKind::PermissionDenied) if !matches!(self, Cleanup) => report.reason("Access was denied for this operation."),
+            _ => report,
         }
     }
 }
@@ -229,12 +327,14 @@ pub enum ConfigError {
     /// The settings did not parse or did not match the expected TOML schema.
     #[code(1)]
     #[details("TOML · DocxiomConfig::parse_config")]
-    #[reason("The settings contain invalid TOML or incompatible values.")]
+    #[reason("The settings contain invalid TOML or incompatible values{location}.")]
     #[solution("Check the syntax and field types in .docxiom/config.toml.")]
-    #[error("configuration file '{}' has invalid TOML or incompatible configuration values{}.", path.display(), line.map(|n|format!(" at line {n}")).unwrap_or_default())]
+    #[error("configuration file '{}' has invalid TOML or incompatible configuration values{location}.", path.display())]
     Toml {
         /// Settings file being decoded. Keep the full path out of diagnostics.
         path: PathBuf,
+        /// Safe location suffix for the diagnostic.
+        location: String,
         /// One-based input line when the parser supplied a usable span.
         line: Option<usize>,
         /// Parser failure that may quote private configuration values.
@@ -311,10 +411,15 @@ pub enum GitDetail {
 pub enum GitError {
     /// Git started and returned an unexpected status. Check state before retrying a write.
     #[code(1)]
-    #[reason("The repository could not complete the requested operation.")]
-    #[solution("Check the repository state and your access permissions.")]
+    #[details("Git · git::command::invoke · {operation} · {status}")]
+    #[reason("{reason}")]
+    #[solution("{solution}")]
     #[error("git {operation} failed in {repository:?} ({status}): {detail}")]
     Command {
+        /// Public explanation selected from the classified Git response.
+        reason: Cow<'static, str>,
+        /// Safe next step for this failure category.
+        solution: Cow<'static, str>,
         /// Git subcommand without its arguments.
         operation: String,
         /// Local repository label, omitted from public diagnostics.
@@ -381,10 +486,12 @@ pub enum DocumentError {
     /// VaultDB rejected the YAML header of a committed note.
     #[code(1)]
     #[details("VaultDB · parse_frontmatter")]
-    #[reason("A note has invalid YAML frontmatter.")]
+    #[reason("A note has invalid YAML frontmatter.{note}")]
     #[solution("Check indentation, keys and quotes in the note header.")]
     #[error("invalid YAML frontmatter in {path:?}")]
     Frontmatter {
+        /// Bounded note label with no directory components.
+        note: String,
         /// Repository-relative path of the affected note.
         path: PathBuf,
         /// VaultDB parser failure. Its text may include private YAML values.
@@ -394,10 +501,12 @@ pub enum DocumentError {
     /// The note body could not be decoded without replacing invalid bytes.
     #[code(2)]
     #[details("Markdown · {source}")]
-    #[reason("A Markdown note is not valid UTF-8.")]
+    #[reason("A Markdown note is not valid UTF-8.{note}")]
     #[solution("Save the note as UTF-8 and commit the corrected version.")]
     #[error("Markdown {path:?} is not valid UTF-8 at byte {}", source.valid_up_to())]
     Encoding {
+        /// Bounded note label with no directory components.
+        note: String,
         /// Repository-relative path of the affected note.
         path: PathBuf,
         /// UTF-8 failure location without a copy of the note.
@@ -474,11 +583,17 @@ pub enum AnalysisError {
 pub enum AgentError {
     /// The script exited unsuccessfully or received a signal. Inspect its status before retrying.
     #[code(1)]
-    #[details("Agent · agent::execute · {0}")]
+    #[details("Agent · agent::execute · {source}")]
     #[reason("The review script stopped unsuccessfully.")]
-    #[solution("Check the provider configuration and script permissions.")]
-    #[error("{0}")]
-    Failed(#[from] AgentFailure),
+    #[solution("{solution}")]
+    #[error("{source}")]
+    Failed {
+        /// Status-specific advice without script output.
+        solution: &'static str,
+        /// Process status and bounded private diagnostics.
+        #[source]
+        source: AgentFailure,
+    },
     /// The process exceeded the supplied deadline in seconds. Detached children may survive.
     #[code(2)]
     #[details("Agent · agent::execute · timeout {0}s")]
@@ -551,36 +666,52 @@ pub enum AgentError {
     Unsupported,
 }
 
+impl From<AgentFailure> for AgentError {
+    fn from(source: AgentFailure) -> Self {
+        let solution = match source.status.code() {
+            Some(127) => "Check that the provider is installed and available on PATH.",
+            Some(126) => "Check the provider executable permissions.",
+            _ => "Check the provider configuration and script permissions.",
+        };
+        Self::Failed { solution, source }
+    }
+}
+
 impl DocXiomError {
-    /// Follow cached, context and cleanup wrappers to the first failure.
-    ///
-    /// Retain the outer error when reporting. A secondary failure may make
-    /// retrying unsafe even when the primary failure looks transient.
+    /// Follow nested causes without losing the outer error.
     pub fn primary(&self) -> &Self {
         match self {
-            Self::Cached(e) => e.primary(),
-            Self::Knowledge(source)
-            | Self::Source { source, .. }
-            | Self::Context { source, .. }
-            | Self::Secondary { source, .. } => source.primary(),
+            Self::Context(context) => context.inner().primary(),
             other => other,
         }
+    }
+
+    /// Inspect a secondary failure before deciding whether retrying is safe.
+    pub fn cleanup(&self) -> Option<&Self> {
+        match self {
+            Self::Context(ErrorContext(Cause::Secondary(_, _, cleanup))) => Some(cleanup),
+            Self::Context(context) => context.inner().cleanup(),
+            _ => None,
+        }
+    }
+
+    /// Identify a failed scan stage using a short public label.
+    pub(crate) fn scoped(self, name: Option<&str>) -> Self {
+        let scope = match name {
+            None => "Knowledge base".to_owned(),
+            Some(name) => {
+                label(name).map_or_else(|| "Source".to_owned(), |name| format!("Source {name}"))
+            }
+        };
+        ErrorContext(Cause::Scope(scope, Box::new(self))).into()
     }
 
     /// Return the original I/O category or its domain equivalent.
     /// A secondary failure never changes this category.
     pub fn kind(&self) -> ErrorKind {
         use ErrorKind::*;
-        match self {
-            Self::Cached(e) => e.kind(),
-            Self::Cli(CliError::Output(e)) => e.kind(),
-            Self::Cli(CliError::Arguments) => InvalidInput,
-            Self::Cli(CliError::Lock | CliError::Access) => Other,
-            Self::Knowledge(source)
-            | Self::Source { source, .. }
-            | Self::Context { source, .. }
-            | Self::Secondary { source, .. } => source.kind(),
-            Self::Operation { source: e, .. } | Self::Io(e) => e.kind(),
+        match self.primary() {
+            Self::Io(e) => e.kind(),
             Self::Config(ConfigError::DuplicateRepository)
             | Self::Git(GitError::BranchExists(_) | GitError::DestinationExists) => AlreadyExists,
             Self::Git(GitError::MissingBranch) => NotFound,
@@ -592,7 +723,7 @@ impl DocXiomError {
             Self::Agent(AgentError::NotExecutable) => PermissionDenied,
             Self::Agent(AgentError::Workspace) => NotADirectory,
             Self::Git(GitError::Command { .. })
-            | Self::Agent(AgentError::Failed(_))
+            | Self::Agent(AgentError::Failed { .. })
             | Self::Config(ConfigError::Serialize(_))
             | Self::Analysis(
                 AnalysisError::MissingKnowledgeBase
@@ -606,32 +737,29 @@ impl DocXiomError {
 }
 
 /// Preserve the typed cause while recording the stage for technical inspection.
-pub(crate) fn with_context(
-    source: impl Into<DocXiomError>,
-    context: impl Into<String>,
-) -> DocXiomError {
-    DocXiomError::Context {
-        context: context.into(),
-        source: Box::new(source.into()),
-    }
+pub fn with_context(source: impl Into<DocXiomError>, context: impl Into<String>) -> DocXiomError {
+    ErrorContext(Cause::Stage(context.into(), Box::new(source.into()))).into()
 }
 
-/// Keep both failures when cleanup or verification also fails.
-pub(crate) fn with_secondary(
+/// Preserve both failures and warn that a retry requires state inspection.
+pub fn with_secondary(
     source: DocXiomError,
     context: &'static str,
     cleanup: impl Into<DocXiomError>,
 ) -> DocXiomError {
-    DocXiomError::Secondary {
-        source: Box::new(source),
+    ErrorContext(Cause::Secondary(
+        Box::new(source),
         context,
-        cleanup: Box::new(cleanup.into()),
-    }
+        Box::new(cleanup.into()),
+    ))
+    .into()
 }
 
 /// A failed script exit.
 /// Display feeds ErrXiom technical details. Keep it limited to process status.
 /// Debug must also omit untrusted stderr.
+#[derive(Error)]
+#[error("agent failed ({status})")]
 pub struct AgentFailure {
     /// Exit code or signal from the operating system.
     pub status: std::process::ExitStatus,
@@ -641,137 +769,23 @@ pub struct AgentFailure {
     pub truncated: bool,
 }
 
-impl std::fmt::Display for AgentFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "agent failed ({})", self.status)
-    }
-}
-
 impl std::fmt::Debug for AgentFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
     }
 }
 
-impl std::error::Error for AgentFailure {}
-
-/// Delegate to the domain failure and preserve the primary code through wrappers.
-impl Diagnose for DocXiomError {
-    fn code(&self) -> ErrorCode {
-        self.diagnose().code
-    }
-    fn reason(&self) -> Option<Cow<'static, str>> {
-        self.diagnose().reason
-    }
-    fn solution(&self) -> Option<Cow<'static, str>> {
-        self.diagnose().solution
-    }
-    fn details(&self) -> Option<String> {
-        self.diagnose().details
-    }
-
-    /// Build a standalone report without logging or copying raw subprocess output.
-    fn diagnose(&self) -> Diagnosis {
-        match self {
-            Self::Cached(e) => e.diagnose(),
-            Self::Cli(e @ CliError::Output(source)) => with_os(e.diagnose(), source),
-            Self::Cli(e) => e.diagnose(),
-            Self::Context { source, .. } => source.diagnose(),
-            Self::Knowledge(source) => scoped(source.diagnose(), "Knowledge base"),
-            Self::Source { name, source } => {
-                let report = source.diagnose();
-                match label(name) {
-                    Some(name) => scoped(report, format_args!("Source {name}")),
-                    None => report,
-                }
-            }
-            Self::Secondary {
-                source, cleanup, ..
-            } => {
-                let d = source.diagnose();
-                let reason = format!(
-                    "{} Cleanup or verification also failed. The remaining state is uncertain.",
-                    d.reason.as_deref().unwrap_or("The operation failed.")
-                );
-                let details = format!(
-                    "{} · Secondary failure: {:?}",
-                    d.details.as_deref().unwrap_or("Operation failed"),
-                    cleanup.kind()
-                );
-                d.reason(reason)
-                    .solution("Inspect the affected files and temporary workspace before retrying.")
-                    .details(details)
-            }
-            Self::Operation { operation, source } => operation_report(operation, source),
-            Self::Io(err) => with_os(CliError::Access.diagnose(), err),
-            Self::Config(err @ ConfigError::Toml { line: Some(n), .. }) => {
-                let mut d = err.diagnose();
-                if let Some(reason) = &mut d.reason {
-                    *reason = format!("{} at line {n}.", reason.trim_end_matches('.')).into();
-                }
-                d
-            }
-            Self::Config(err) => err.diagnose(),
-            Self::Git(
-                err @ GitError::Command {
-                    operation,
-                    status,
-                    detail,
-                    ..
-                },
-            ) => {
-                let op = label(operation).unwrap_or("command");
-                let d = err
-                    .diagnose()
-                    .details(format!("Git · git::command::invoke · {op} · {status}"));
-                // Keep GIT-001 even when the subprocess supplied a more specific cause.
-                match (detail.reason(), detail.solution()) {
-                    (Some(why), Some(fix)) => d.reason(why).solution(fix),
-                    _ => d,
-                }
-            }
-            Self::Git(err) => err.diagnose(),
-            Self::Agent(err) => {
-                let d = err.diagnose();
-                let AgentError::Failed(failure) = err else {
-                    return d;
-                };
-                match failure.status.code() {
-                    Some(127) => {
-                        d.solution("Check that the provider is installed and available on PATH.")
-                    }
-                    Some(126) => d.solution("Check the provider executable permissions."),
-                    _ => d,
-                }
-            }
-            Self::Analysis(err) => err.diagnose(),
-            Self::Document(err) => {
-                let mut d = err.diagnose();
-                let path = match err {
-                    DocumentError::Frontmatter { path, .. }
-                    | DocumentError::Encoding { path, .. } => path,
-                    DocumentError::Path(_) => return d,
-                };
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(label)
-                    && let Some(reason) = &mut d.reason
-                {
-                    reason.to_mut().push_str(&format!(" ({name})"));
-                }
-                d
-            }
-        }
-    }
-}
-/// Prefix the reason without changing the original code or recovery advice.
-fn scoped(mut report: Diagnosis, scope: impl std::fmt::Display) -> Diagnosis {
-    if let Some(reason) = &mut report.reason {
-        *reason = format!("{scope}: {reason}").into();
-    }
-    report
+/// Only expose a validated basename in a document diagnosis.
+pub(crate) fn note_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(label)
+        .map(|name| format!(" ({name})"))
+        .unwrap_or_default()
 }
 
 // Only short display names may identify a source or note.
-fn label(name: &str) -> Option<&str> {
+pub(crate) fn label(name: &str) -> Option<&str> {
     (!name.is_empty()
         && name.len() <= 80
         && name
@@ -780,51 +794,11 @@ fn label(name: &str) -> Option<&str> {
     .then_some(name)
 }
 
-/// Append only the error kind and numeric OS code, excluding system text.
-fn with_os(mut report: Diagnosis, err: &io::Error) -> Diagnosis {
-    let details = report.details.get_or_insert_with(|| "I/O".into());
-    details.push_str(&format!(" · {:?}", err.kind()));
+/// Include only the OS category and code, since system text can expose inputs.
+fn os_details(stage: &str, err: &io::Error) -> String {
+    let mut text = format!("{stage} · {:?}", err.kind());
     if let Some(code) = err.raw_os_error() {
-        details.push_str(&format!(" · OS code {code}"));
+        text.push_str(&format!(" · OS code {code}"));
     }
-    report
-}
-
-/// Resolve ambiguous I/O kinds using the operation that actually failed.
-fn operation_report(op: &Operation, err: &io::Error) -> Diagnosis {
-    use Operation::*;
-    let d = op.diagnose();
-    let report=match (op, err.kind()) {
-        (Directory(_), ErrorKind::NotFound) => d
-            .reason("The specified directory does not exist.")
-            .solution("Check the directory name. For a relative path, check which directory you ran DocXiom from."),
-        (Directory(_), ErrorKind::PermissionDenied) => d
-            .reason("You do not have access to the repository directory.")
-            .solution("Check access permissions for the directory and its parents."),
-        (Directory(_), ErrorKind::NotADirectory) => d
-            .details("Filesystem · directory validation")
-            .reason("Part of the path is a file.")
-            .solution("Choose a directory inside the project."),
-        (Git(_), ErrorKind::NotFound) => d
-            .reason("The required Git executable could not be found.")
-            .solution("Check that Git is installed and available on PATH."),
-        (ReadSettings(_), ErrorKind::NotFound) => d
-            .reason("No settings file was found in the current directory.")
-            .solution("Run DocXiom from your configured directory or start with DocXiom set <PATH>."),
-        (ReadSettings(_), ErrorKind::InvalidData) => d
-            .reason("The settings file is not valid UTF-8.")
-            .solution("Save .docxiom/config.toml as UTF-8."),
-        (SaveSettings(..), ErrorKind::AlreadyExists) => d
-            .reason("A temporary settings file already exists.")
-            .solution("Check for another writer or an interrupted save before changing .docxiom/config.toml.tmp."),
-        (AgentFile, ErrorKind::NotFound) => d
-            .reason("The selected agent file does not exist."),
-        (Script, ErrorKind::NotFound) => d
-            .reason("The script or its interpreter could not be found."),
-        (Cleanup, _) => d,
-        (_, ErrorKind::PermissionDenied) => d
-            .reason("Access was denied for this operation."),
-        _ => d,
-    };
-    with_os(report, err)
+    text
 }

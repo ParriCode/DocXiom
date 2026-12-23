@@ -205,17 +205,17 @@ fn invalid_entries_are_rejected_on_load_and_save() {
 #[test]
 fn cleanup_failure_preserves_the_original_error_and_both_diagnostics() {
     use docxiom::DocXiomError;
-    let error = DocXiomError::Secondary {
-        source: Box::new(DocXiomError::Context {
-            context: "cannot replace configuration".into(),
-            source: Box::new(io::Error::from(io::ErrorKind::PermissionDenied).into()),
-        }),
-        context: "cannot remove temporary file",
-        cleanup: Box::new(io::Error::from(io::ErrorKind::DirectoryNotEmpty).into()),
-    };
+    let error = docxiom::error::with_secondary(
+        docxiom::error::with_context(
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            "cannot replace configuration",
+        ),
+        "cannot remove temporary file",
+        io::Error::from(io::ErrorKind::DirectoryNotEmpty),
+    );
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(matches!(error.primary(), DocXiomError::Io(e) if e.kind() == error.kind()));
-    assert!(matches!(&error, DocXiomError::Secondary { cleanup, .. }
+    assert!(matches!(error.cleanup(), Some(cleanup)
         if cleanup.kind() == io::ErrorKind::DirectoryNotEmpty));
     let diagnostic = error.to_string();
     assert!(diagnostic.contains("cannot replace configuration"));

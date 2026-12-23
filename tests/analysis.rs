@@ -210,9 +210,19 @@ fn scan_ranks_notes_from_commits_and_ignores_pending_edits() {
     let diagnostic = String::from_utf8_lossy(&invalid.stderr);
     assert!(diagnostic.contains("backend"), "{diagnostic}");
     assert_eq!(diagnostic.matches("Could not complete the scan").count(), 1);
-    fs::write(source.join("login.rs"), "Redis\n".repeat(55)).unwrap();
+    let lines = format!(
+        "{}\n{}old_token_extra\n",
+        "ñ".repeat(161),
+        "Redis\n".repeat(53)
+    );
+    fs::write(source.join("login.rs"), lines).unwrap();
     commit(&source);
     let long = scan();
+    assert!(
+        long.contains("Noise.md"),
+        "The last omitted line should match Noise.md"
+    );
+    assert!(long.contains(&format!("{}…", "ñ".repeat(159))));
     fs::write(source.join("config.txt"), "password=example_marker").unwrap();
     commit(&source);
     assert!(scan().contains("password=example_marker"));

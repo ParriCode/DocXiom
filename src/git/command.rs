@@ -1,8 +1,7 @@
 //! Shared Git process handling.
-use crate::error::{GitDetail, Operation};
 use crate::{
-    Result,
-    error::{DocXiomError, GitError},
+    Diagnose, DocXiomError, Result,
+    error::{GitDetail, GitError, Operation},
 };
 use std::{
     fs,
@@ -69,7 +68,13 @@ pub(super) fn git_failure(path: &Path, operation: &str, out: &Output) -> DocXiom
         _ => GitDetail::Other,
     };
     GitError::Command {
-        operation: operation.into(),
+        reason: detail
+            .reason()
+            .unwrap_or("The repository could not complete the requested operation.".into()),
+        solution: detail
+            .solution()
+            .unwrap_or("Check the repository state and your access permissions.".into()),
+        operation: crate::error::label(operation).unwrap_or("command").into(),
         repository: label.into(),
         status: out.status,
         detail,
@@ -94,12 +99,8 @@ pub(super) fn git_text(path: &Path, args: &[&str]) -> Result<String> {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
-    String::from_utf8(bytes).map_err(|e| {
-        let operation = args.first().copied().unwrap_or("command");
-        GitError::Encoding {
-            operation: operation.into(),
-            source: e.utf8_error(),
-        }
-        .into()
-    })
+    Ok(String::from_utf8(bytes).map_err(|e| GitError::Encoding {
+        operation: args.first().copied().unwrap_or("command").into(),
+        source: e.utf8_error(),
+    })?)
 }

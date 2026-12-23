@@ -8,7 +8,6 @@ edition = "2024"
 name = "docxiom"
 
 [dependencies]
-thiserror = "2"
 clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = "4.6.12"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -17,7 +16,8 @@ toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
 vaultdb-core = { git = "https://github.com/rusenbb/vaultdb.git", version = "1.6.1" }
-errxiom = "0.1.0"
+errxiom = "0.4.0"
+thiserror = "2.0.24"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

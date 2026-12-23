@@ -39,6 +39,9 @@ fn same_os_error_different_actions_and_recovery() {
         let verbose = failure(dir, &args, false);
         assert!(verbose.starts_with(&format!("{plain}\n  Technical details")));
         assert!(verbose.contains("canonicalize") && verbose.contains("NotFound"));
+        assert!(
+            !verbose.contains("CliError") && !verbose.contains("cannot resolve repository path")
+        );
     }
     let missing_git = failure(dir, &["set", ".", "-v"], true);
     assert!(missing_git.contains("[IO-002] Could not select the knowledge base"));
@@ -70,14 +73,16 @@ fn settings_and_parser_failures_do_not_reveal_input() {
 
 #[test]
 fn secondary_failure_keeps_code_and_blocks_blind_retry() {
-    let e = DocXiomError::Secondary {
-        context: "private_marker",
-        source: Box::new(AgentError::Timeout(12).into()),
-        cleanup: Box::new(DocXiomError::Operation {
-            operation: Operation::Cleanup,
-            source: std::io::ErrorKind::PermissionDenied.into(),
-        }),
-    };
+    let e = docxiom::error::with_secondary(
+        AgentError::Timeout(12).into(),
+        "private_marker",
+        Operation::Cleanup.failed(std::io::ErrorKind::PermissionDenied.into()),
+    );
+    assert_eq!(
+        e.cleanup().unwrap().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(e.primary().kind(), std::io::ErrorKind::TimedOut);
     let report = e.diagnose().failure("Could not review the scan");
     let plain = report.to_string();
     assert!(
@@ -94,10 +99,8 @@ fn existing_file_and_denied_access_have_distinct_guidance() {
     fs::write(dir.path().join("private_marker"), "").unwrap();
     let log = failure(dir.path(), &["add", "private_marker", "-v"], false);
     assert!(log.contains("NotADirectory") && log.contains("Choose a directory"));
-    let denied = DocXiomError::Operation {
-        operation: Operation::Directory("private_marker".into()),
-        source: std::io::ErrorKind::PermissionDenied.into(),
-    };
+    let denied = Operation::Directory("private_marker".into())
+        .failed(std::io::ErrorKind::PermissionDenied.into());
     let report = denied.diagnose().failure("Could not add repository");
     assert!(report.to_string().contains("permissions"));
     assert!(!format!("{report:#}").contains("private_marker"));
@@ -126,15 +129,12 @@ fn command_context_keeps_derived_guidance_and_details() {
     let base = err.diagnose();
     assert_eq!(base.code.to_string(), "AGENT-002");
     assert!(base.reason.as_deref().unwrap().contains("42"));
-    assert!(base.details.as_deref().unwrap().contains("42s"));
-    let wrapped = DocXiomError::Context {
-        source: Box::new(err.into()),
-        context: "private_marker".into(),
-    };
+    assert!(base.detail_text().unwrap().contains("42s"));
+    let wrapped = docxiom::error::with_context(err, "private_marker");
     let report = wrapped.diagnose().failure("Could not review the scan");
     assert_eq!(report.reason, base.reason);
     assert_eq!(report.solution, base.solution);
-    assert_eq!(report.details, base.details);
+    assert_eq!(report.detail_text(), base.detail_text());
     assert!(!report.to_string().contains("agent::execute"));
     assert!(!format!("{report:?}").contains("private_marker"));
 }
@@ -149,18 +149,12 @@ fn only_status_crosses_the_agent_boundary() {
             stderr: b"private_marker".to_vec(),
             truncated: false,
         };
-        let err = DocXiomError::Agent(AgentError::Failed(failure));
+        let err = DocXiomError::Agent(AgentError::from(failure));
         let report = err.diagnose().failure("Could not review the scan");
         assert_eq!(report.code.to_string(), "AGENT-001");
         assert!(report.solution.as_deref().unwrap().contains(hint));
-        assert!(
-            report
-                .details
-                .as_deref()
-                .unwrap()
-                .contains(&code.to_string())
-        );
-        assert!(!report.details.as_deref().unwrap().contains(hint));
+        assert!(report.detail_text().unwrap().contains(&code.to_string()));
+        assert!(!report.detail_text().unwrap().contains(hint));
         assert!(!format!("{report:?}").contains("private_marker"));
     }
 }
@@ -182,7 +176,205 @@ fn question_mark_preserves_source_and_delegates_errxiom_fields() {
     assert_eq!(error.code().to_string(), "AGENT-002");
     assert_eq!(error.reason(), report.reason);
     assert_eq!(error.solution(), report.solution);
-    assert_eq!(error.details(), report.details);
+    assert_eq!(error.details().as_deref(), report.detail_text());
     assert!(report.failure.is_none());
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn command_conversion_forwards_the_entire_domain_report() {
+    use docxiom::{cli::CommandResult, error::CliError};
+    use std::error::Error;
+
+    fn dispatch(result: docxiom::Result<()>) -> CommandResult<()> {
+        result?;
+        Ok(())
+    }
+
+    let domain = docxiom::error::with_secondary(
+        AgentError::Timeout(9).into(),
+        "private_marker",
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+    );
+    let expected = domain.diagnose();
+    let command = dispatch(Err(domain)).unwrap_err();
+    assert!(matches!(command, CliError::Library(_)));
+    assert!(command.source().unwrap().is::<DocXiomError>());
+    assert_eq!(command.code().to_string(), "AGENT-002");
+    assert_eq!(command.reason(), expected.reason);
+    assert_eq!(command.solution(), expected.solution);
+    assert_eq!(command.details().as_deref(), expected.detail_text());
+    let report = command.diagnose();
+    assert_eq!(format!("{report:#}"), format!("{expected:#}"));
+    assert!(!format!("{report:#}").contains("private_marker"));
+    assert!(
+        report
+            .error_label_visible(false)
+            .to_string()
+            .starts_with("[AGENT-002]")
+    );
+}
+
+#[test]
+fn local_argument_errors_keep_the_cli_category() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = failure(dir.path(), &["-v", "agent", "timeout", "0"], false);
+    assert!(log.starts_with("ERROR [CLI-001]"));
+    assert_eq!(log.matches("ERROR").count(), 1);
+    assert!(log.contains("Technical details"));
+}
+
+#[test]
+fn transparent_layers_preserve_domain_guidance_and_local_io_fallback() {
+    use docxiom::error::{AnalysisError, CliError};
+
+    let domain = AnalysisError::MissingSources;
+    let expected = domain.diagnose();
+    let command = CliError::from(DocXiomError::from(domain));
+    assert_eq!(command.code().to_string(), expected.code.to_string());
+    assert_eq!(command.reason(), expected.reason);
+    assert_eq!(command.solution(), expected.solution);
+    assert_eq!(command.details().as_deref(), expected.detail_text());
+    assert_eq!(format!("{:#}", command.diagnose()), format!("{expected:#}"));
+
+    let io = DocXiomError::from(std::io::Error::other("private_marker"));
+    assert_eq!(io.code().to_string(), "CLI-004");
+    assert!(!format!("{:#}", io.diagnose()).contains("private_marker"));
+}
+
+#[test]
+fn nested_context_preserves_os_cause_and_cleanup_without_leaking_stage_labels() {
+    use docxiom::error::{CliError, with_context, with_secondary};
+    use std::{error::Error, io};
+
+    let original = io::Error::from_raw_os_error(2);
+    let primary = Operation::Directory("private_marker".into()).failed(original);
+    let error = with_context(
+        with_secondary(
+            primary,
+            "private_marker",
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        ),
+        "private_marker",
+    );
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        error.cleanup().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let command = CliError::from(error);
+    let mut cause: &dyn Error = &command;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    assert_eq!(
+        cause.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(2)
+    );
+
+    let report = command.diagnose();
+    assert_eq!(report.code.to_string(), "IO-001");
+    assert_eq!(command.reason(), report.reason);
+    assert_eq!(command.solution(), report.solution);
+    assert_eq!(command.details().as_deref(), report.detail_text());
+    let plain = report.to_string();
+    assert!(plain.contains("directory does not exist") && plain.contains("uncertain"));
+    assert!(plain.contains("before retrying") && !plain.contains("OS code"));
+    let verbose = format!("{report:#}");
+    assert!(verbose.contains("OS code 2") && verbose.contains("PermissionDenied"));
+    assert!(!verbose.contains("private_marker"));
+}
+
+#[test]
+fn operation_advice_keeps_defaults_when_only_the_reason_changes() {
+    use std::io::ErrorKind::*;
+    for (operation, kind, fragment) in [
+        (Operation::AgentFile, NotFound, "does not exist"),
+        (Operation::Script, NotFound, "interpreter"),
+        (Operation::Transport, PermissionDenied, "denied"),
+        (Operation::Cleanup, PermissionDenied, "may remain"),
+    ] {
+        let expected = operation.solution();
+        let error = operation.failed(kind.into());
+        assert_eq!(error.solution(), expected);
+        assert!(error.reason().unwrap().contains(fragment));
+    }
+}
+
+#[test]
+fn invalid_utf8_settings_are_never_reinitialized() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".docxiom/config.toml");
+    fs::create_dir(dir.path().join(".docxiom")).unwrap();
+    let contents = b"private_marker\xff";
+    fs::write(&path, contents).unwrap();
+    for command in ["scan", "list"] {
+        let log = failure(dir.path(), &[command, "-v"], false);
+        assert!(log.contains("[IO-003]") && log.contains("Save .docxiom/config.toml as UTF-8"));
+        assert!(log.contains("InvalidData"));
+        assert_eq!(fs::read(&path).unwrap(), contents);
+    }
+}
+
+#[test]
+fn command_result_retains_catalog_guidance_until_rendering() {
+    use docxiom::{cli::CommandResult, error::CliError};
+    use errxiom::ResultExt;
+
+    let result: CommandResult<()> = Err(CliError::CLI_005);
+    let report = result
+        .diagnose()
+        .context("Could not add repository")
+        .unwrap_err();
+    assert_eq!(report.code.to_string(), "CLI-005");
+    assert_eq!(report.failure.as_deref(), Some("Could not add repository"));
+    assert_eq!(report.reason, CliError::Lock.reason());
+    assert_eq!(report.solution, CliError::Lock.solution());
+    assert!(report.captured_source().is_some());
+    let verbose = report.verbose(true).source_visible(false).to_string();
+    assert!(verbose.contains("RwLock poisoned"));
+    assert!(!verbose.contains("configuration lock poisoned"));
+}
+
+#[test]
+fn command_selector_distinguishes_pipe_failure_and_preserves_other_causes() {
+    use docxiom::error::CliError;
+    use errxiom::ResultExt;
+    use std::io::ErrorKind;
+    for (kind, advice) in [
+        (ErrorKind::BrokenPipe, "redirect the result"),
+        (ErrorKind::PermissionDenied, "Check that the destination"),
+    ] {
+        let result: std::io::Result<()> = Err(kind.into());
+        let report = result
+            .context_by(CliError::output, "Could not list repositories")
+            .unwrap_err();
+        assert_eq!(report.code.to_string(), "CLI-002");
+        assert_eq!(
+            report.failure.as_deref(),
+            Some("Could not list repositories")
+        );
+        assert!(report.solution.unwrap().contains(advice));
+    }
+}
+
+#[test]
+fn dispatch_sets_action_even_when_initialization_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".docxiom")).unwrap();
+    fs::write(
+        dir.path().join(".docxiom/config.toml"),
+        "bad = private_marker",
+    )
+    .unwrap();
+    for (command, action) in [
+        ("add", "add repository"),
+        ("set", "select the knowledge base"),
+    ] {
+        let log = failure(dir.path(), &[command, ".", "-v"], false);
+        assert!(
+            log.starts_with(&format!("ERROR [CFG-001] Could not {action}")),
+            "{log}"
+        );
+    }
 }

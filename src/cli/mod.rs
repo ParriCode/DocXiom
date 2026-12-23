@@ -7,3 +7,6 @@ mod commands;
 
 pub use args::{AgentCommands, Cli, Commands, ScanArgs};
 pub use commands::{execute, help, write_result};
+
+/// Compatibility alias for callers that still need typed errors. Dispatch returns `errxiom::Result`.
+pub type CommandResult<T> = std::result::Result<T, crate::error::CliError>;

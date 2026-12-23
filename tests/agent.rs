@@ -178,7 +178,8 @@ fn rejects_failed_and_malformed_output() {
     let f = Fixture::new();
     let err = agent::execute(&f.script("echo private_marker >&2; exit 7"), &f.0, "").unwrap_err();
     assert!(err.to_string().contains('7') && !err.to_string().contains("private_marker"));
-    let docxiom::DocXiomError::Agent(docxiom::error::AgentError::Failed(failed)) = err.primary()
+    let docxiom::DocXiomError::Agent(docxiom::error::AgentError::Failed { source: failed, .. }) =
+        err.primary()
     else {
         panic!("expected failed script exit")
     };

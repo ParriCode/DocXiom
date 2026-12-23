@@ -15,7 +15,7 @@
 use crate::git::repository_root;
 use crate::{
     Result,
-    error::{ConfigError, DocXiomError},
+    error::{ConfigError, DocXiomError, Operation, with_secondary},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -93,32 +93,23 @@ impl DocxiomConfig {
     /// ```
     pub fn load_config(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let contents = match fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if let Some(parent) = path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                {
-                    fs::create_dir_all(parent).map_err(|error| {
-                        file_error("create configuration directory", parent, error)
-                    })?;
-                }
-                match OpenOptions::new().write(true).create_new(true).open(path) {
-                    Ok(_) => String::new(),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        fs::read_to_string(path).map_err(|error| {
-                            crate::error::Operation::ReadSettings(path.into()).failed(error)
-                        })?
-                    }
-                    Err(error) => return Err(file_error("create configuration file", path, error)),
-                }
+        match Self::read_existing(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            result => return result,
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| {
+                Operation::SaveSettings("create configuration directory", parent.into()).failed(e)
+            })?;
+        }
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(_) => Self::parse_config(path, ""),
+            // Another writer may have won the race. Never replace its settings.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Self::read_existing(path),
+            Err(e) => {
+                Err(Operation::SaveSettings("create configuration file", path.into()).failed(e))
             }
-            Err(error) => {
-                return Err(crate::error::Operation::ReadSettings(path.into()).failed(error));
-            }
-        };
-        Self::parse_config(path, &contents)
+        }
     }
 
     /// Read an existing configuration without creating files during a scan.
@@ -126,8 +117,8 @@ impl DocxiomConfig {
     /// # Errors
     /// Returns an error for missing, unreadable or malformed configuration.
     pub fn read_existing(path: &Path) -> Result<Self> {
-        let contents = fs::read_to_string(path)
-            .map_err(|e| crate::error::Operation::ReadSettings(path.into()).failed(e))?;
+        let contents =
+            fs::read_to_string(path).map_err(|e| Operation::ReadSettings(path.into()).failed(e))?;
         Self::parse_config(path, &contents)
     }
 
@@ -139,6 +130,7 @@ impl DocxiomConfig {
                 .and_then(|span| contents.get(..span.start))
                 .map(|before| before.bytes().filter(|&b| b == b'\n').count() + 1);
             ConfigError::Toml {
+                location: line.map(|n| format!(" at line {n}")).unwrap_or_default(),
                 path: path.to_owned(),
                 line,
                 source: Box::new(error),
@@ -159,25 +151,25 @@ impl DocxiomConfig {
     }
 
     /// Check the full list in its on-disk form before separating or writing roles.
-    fn validate(&self) -> Result<()> {
+    fn validate(&self) -> std::result::Result<(), ConfigError> {
         if let Some(agent) = &self.agent {
             agent.validate()?;
         }
-        let invalid = |reason| DocXiomError::Config(ConfigError::Invalid(reason));
+        use ConfigError::Invalid;
         let mut paths = HashSet::new();
         let mut marked = false;
         for repo in &self.git_repositories {
             if repo.knowledge_base && marked {
-                return Err(invalid(
+                return Err(Invalid(
                     "multiple knowledge bases. Keep knowledge_base = true on only one repository",
                 ));
             }
             marked |= repo.knowledge_base;
             if repo.name.trim().is_empty() || repo.path.as_os_str().is_empty() {
-                return Err(invalid("each repository needs a non-empty name and path"));
+                return Err(Invalid("each repository needs a non-empty name and path"));
             }
             if !paths.insert(&repo.path) {
-                return Err(invalid(
+                return Err(Invalid(
                     "duplicate repository path. Keep one entry per repository",
                 ));
             }
@@ -355,30 +347,27 @@ impl DocxiomConfig {
         stored.validate()?;
         let contents = toml::to_string_pretty(&stored).map_err(ConfigError::Serialize)?;
         let temporary = self.config_path.with_extension("toml.tmp");
+        let temp_error = |stage, e| Operation::SaveSettings(stage, temporary.clone()).failed(e);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)
-            .map_err(|error| file_error("create temporary configuration file (an existing temporary file may indicate another writer or an interrupted save)", &temporary, error))?;
+            .map_err(|e| temp_error("create temporary configuration file", e))?;
         let result = (|| {
-            file.write_all(contents.as_bytes()).map_err(|error| {
-                file_error("write temporary configuration file", &temporary, error)
-            })?;
-            file.sync_all().map_err(|error| {
-                file_error(
-                    "flush temporary configuration file to disk",
-                    &temporary,
-                    error,
-                )
-            })?;
+            file.write_all(contents.as_bytes())
+                .map_err(|e| temp_error("write temporary configuration file", e))?;
+            file.sync_all()
+                .map_err(|e| temp_error("flush temporary configuration file to disk", e))?;
             drop(file);
-            fs::rename(&temporary, &self.config_path)
-                .map_err(|error| file_error("replace configuration file", &self.config_path, error))
+            fs::rename(&temporary, &self.config_path).map_err(|e| {
+                Operation::SaveSettings("replace configuration file", self.config_path.clone())
+                    .failed(e)
+            })
         })();
         result.map_err(|primary| match fs::remove_file(&temporary) {
             Ok(()) => primary,
             Err(e) if e.kind() == io::ErrorKind::NotFound => primary,
-            Err(cleanup) => crate::error::with_secondary(
+            Err(cleanup) => with_secondary(
                 primary,
                 "could not remove temporary configuration file",
                 cleanup,
@@ -395,10 +384,6 @@ fn repository_name(root: &Path) -> Result<String> {
         .ok_or_else(|| ConfigError::Invalid("repository name must be UTF-8").into())
 }
 
-/// Retain the failed write stage and path for library callers.
-fn file_error(operation: &'static str, path: &Path, error: io::Error) -> DocXiomError {
-    crate::error::Operation::SaveSettings(operation, path.into()).failed(error)
-}
 /// A local Git root; the knowledge base uses the same representation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Repository {

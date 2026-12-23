@@ -3,9 +3,10 @@
 
 use crate::{
     Result,
-    error::{AgentError, AnalysisError, DocumentError, GitError},
+    config::DocxiomConfig,
+    error::{AnalysisError, DocumentError, GitError},
+    git,
 };
-use crate::{config::DocxiomConfig, error::Operation, git};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -87,6 +88,7 @@ pub fn load_knowledge_base(root: &Path) -> Result<KnowledgeBase> {
         let fields = match frontmatter::extract_frontmatter(&text) {
             Some((yaml, _)) => frontmatter::parse_frontmatter(yaml).map_err(|source| {
                 DocumentError::Frontmatter {
+                    note: crate::error::note_label(&path),
                     path: path.clone(),
                     source: Box::new(source),
                 }
@@ -284,6 +286,47 @@ fn analyze_links(knowledge: &KnowledgeBase, found: &mut BTreeMap<PathBuf, Eviden
     }
 }
 
+const MAX_DOCUMENTS: usize = 12;
+const MAX_LINES: usize = 40;
+const MAX_LINE_CHARS: usize = 160;
+
+/// Score all evidence before selecting references for display.
+fn to_match(path: PathBuf, evidence: Evidence) -> DocumentMatch {
+    let Evidence { hits, via } = evidence;
+    let weight = hits.values().map(|(_, w)| w).sum::<usize>() + via.len().min(2);
+    let mut hits: Vec<_> = hits.into_iter().collect();
+    hits.sort_by_key(|(_, (_, w))| std::cmp::Reverse(*w));
+    let references: Vec<_> = hits
+        .into_iter()
+        .take(6)
+        .map(|(term, (line, _))| format!("{term}@{line}"))
+        .collect();
+
+    DocumentMatch {
+        document: path.display().to_string(),
+        weight,
+        references: references.join(" "),
+        via: via.into_iter().take(2).collect::<Vec<_>>().join(" | "),
+    }
+}
+
+/// Shorten displayed lines and return the number of omitted lines.
+fn trim_changes(changes: &mut Vec<Change>) -> usize {
+    let omitted = changes.len().saturating_sub(MAX_LINES);
+    changes.truncate(MAX_LINES);
+    for change in changes {
+        if change.text.chars().nth(MAX_LINE_CHARS).is_some() {
+            change.text = change
+                .text
+                .chars()
+                .take(MAX_LINE_CHARS - 1)
+                .chain(['…'])
+                .collect();
+        }
+    }
+    omitted
+}
+
 /// Rank notes for one source against the given vault. Default to the first
 /// parent of HEAD, or the empty tree for the first commit.
 ///
@@ -302,39 +345,20 @@ pub fn build_report(
         return Err(AnalysisError::PathEncoding.into());
     }
     let mut changes = changed_lines(&files, &patch)?;
-    let refs = extract_references(&changes);
-    let mut found = find_related_documents(knowledge, &files, &refs);
+    let mut found = find_related_documents(knowledge, &files, &extract_references(&changes));
     analyze_links(knowledge, &mut found);
+
     let mut documents: Vec<_> = found
         .into_iter()
-        .map(|(path, e)| {
-            let weight = e.hits.values().map(|(_, w)| w).sum::<usize>() + e.via.len().min(2);
-            let mut hits: Vec<_> = e.hits.into_iter().collect();
-            hits.sort_by_key(|(_, (_, w))| std::cmp::Reverse(*w));
-            let references = hits
-                .into_iter()
-                .take(6)
-                .map(|(term, (line, _))| format!("{term}@{line}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            DocumentMatch {
-                document: path.display().to_string(),
-                weight,
-                references,
-                via: e.via.into_iter().take(2).collect::<Vec<_>>().join(" | "),
-            }
-        })
+        .map(|(path, evidence)| to_match(path, evidence))
         .collect();
     documents.sort_by_key(|d| std::cmp::Reverse(d.weight));
-    let omitted_documents = documents.len().saturating_sub(12);
-    documents.truncate(12);
-    let omitted_lines = changes.len().saturating_sub(40);
-    changes.truncate(40);
-    for change in &mut changes {
-        if change.text.chars().count() > 160 {
-            change.text = change.text.chars().take(159).chain(['…']).collect();
-        }
-    }
+    let omitted_documents = documents.len().saturating_sub(MAX_DOCUMENTS);
+    documents.truncate(MAX_DOCUMENTS);
+
+    // Every changed line contributes terms, including those omitted from the report.
+    let omitted_lines = trim_changes(&mut changes);
+
     Ok(AnalysisReport {
         repository: repo.name.clone(),
         branch: git::current_branch(root)?,
@@ -382,17 +406,11 @@ fn prepare(config: &DocxiomConfig, since: Option<&str>) -> Result<(KnowledgeBase
     if config.git_repositories.is_empty() {
         return Err(AnalysisError::MissingSources.into());
     }
-    let knowledge =
-        load_knowledge_base(vault).map_err(|e| crate::DocXiomError::Knowledge(Box::new(e)))?;
+    let knowledge = load_knowledge_base(vault).map_err(|e| e.scoped(None))?;
     let sources = config
         .git_repositories
         .iter()
-        .map(|repo| {
-            build_report(&knowledge, repo, since).map_err(|e| crate::DocXiomError::Source {
-                name: repo.name.clone(),
-                source: Box::new(e),
-            })
-        })
+        .map(|repo| build_report(&knowledge, repo, since).map_err(|e| e.scoped(Some(&repo.name))))
         .collect::<Result<Vec<_>>>()?;
     let context = ScanReport {
         knowledge_commit: knowledge.tip.clone(),
@@ -411,7 +429,8 @@ fn prepare(config: &DocxiomConfig, since: Option<&str>) -> Result<(KnowledgeBase
 /// Propagates scan, workspace, serialization and agent failures.
 #[cfg(unix)]
 pub fn review(config: &DocxiomConfig, since: Option<&str>) -> Result<String> {
-    use std::fs;
+    use crate::error::{AgentError, Operation, with_secondary};
+
     let settings = config
         .agent
         .as_ref()
@@ -422,44 +441,49 @@ pub fn review(config: &DocxiomConfig, since: Option<&str>) -> Result<String> {
         return Ok("No committed changes to review.".into());
     }
     let toon = encode(&context)?;
+    let workspace = tempfile::tempdir().map_err(|e| Operation::Workspace.failed(e))?;
+    let result = write_workspace(workspace.path(), &knowledge, &context).and_then(|()| {
+        let response = crate::agent::execute(settings, workspace.path(), &toon)?;
+        if response.output.trim().is_empty() {
+            return Err(AgentError::EmptyReview.into());
+        }
+        Ok(response.output)
+    });
+    // Drop cannot report whether private note copies were removed.
+    match (result, workspace.close()) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(e)) => Err(Operation::Cleanup.failed(e)),
+        (Err(e), Err(cleanup)) => Err(with_secondary(e, "cannot remove review workspace", cleanup)),
+    }
+}
+
+/// Copy selected notes once in snapshot order and map their generated names to original paths.
+#[cfg(unix)]
+fn write_workspace(dir: &Path, knowledge: &KnowledgeBase, context: &ScanReport) -> Result<()> {
+    use crate::error::Operation;
+
     let selected: BTreeSet<_> = context
         .sources
         .iter()
         .flat_map(|source| &source.documents)
         .map(|note| Path::new(&note.document))
         .collect();
-    let workspace = tempfile::tempdir().map_err(|e| Operation::Workspace.failed(e))?;
-    let result = (|| {
-        // Generated names keep repository paths and AGENTS.md out of policy discovery.
-        let mut index = BTreeMap::new();
-        for note in &knowledge.records {
-            if selected.contains(note.path.as_path()) {
-                let name = format!("note-{}.md", index.len() + 1);
-                let text = note
-                    .raw_content
-                    .as_deref()
-                    .ok_or(AnalysisError::MissingNote)?;
-                fs::write(workspace.path().join(&name), text)
-                    .map_err(|e| Operation::Workspace.failed(e))?;
-                index.insert(name, &note.path);
-            }
-        }
-        let mapping = encode(&index)?;
-        fs::write(workspace.path().join("index.toon"), mapping)
-            .map_err(|e| Operation::Workspace.failed(e))?;
-        let response = crate::agent::execute(settings, workspace.path(), &toon)?;
-        if response.output.trim().is_empty() {
-            return Err(AgentError::EmptyReview.into());
-        }
-        Ok(response.output)
-    })();
-    match (result, workspace.close()) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(e)) => Err(crate::error::Operation::Cleanup.failed(e)),
-        (Err(e), Err(cleanup)) => Err(crate::error::with_secondary(
-            e,
-            "cannot remove review workspace",
-            cleanup,
-        )),
+    let notes = knowledge
+        .records
+        .iter()
+        .filter(|note| selected.contains(note.path.as_path()));
+
+    // Generated names keep a selected AGENTS.md out of policy discovery.
+    let mut index = BTreeMap::new();
+    for (i, note) in notes.enumerate() {
+        let name = format!("note-{}.md", i + 1);
+        let text = note
+            .raw_content
+            .as_deref()
+            .ok_or(AnalysisError::MissingNote)?;
+        std::fs::write(dir.join(&name), text).map_err(|e| Operation::Workspace.failed(e))?;
+        index.insert(name, &note.path);
     }
+    std::fs::write(dir.join("index.toon"), encode(&index)?)
+        .map_err(|e| Operation::Workspace.failed(e))
 }

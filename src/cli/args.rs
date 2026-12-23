@@ -154,7 +154,7 @@ pub fn arguments(
         Some("agent" | "instructions") => "Could not process the agent settings",
         _ => "Could not process the command",
     };
-    CliError::Arguments
+    CliError::CLI_001
         .diagnose()
         .reason(why)
         .solution(fix)

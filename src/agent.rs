@@ -1,10 +1,9 @@
 //! Run a trusted external agent with separate instructions and TOON evidence.
 //! The caller selects an isolated workspace. A working directory is not a sandbox.
 
-use crate::error::with_context;
 use crate::{
     Result,
-    error::{AgentError, ConfigError},
+    error::{AgentError, ConfigError, Operation, with_context},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -50,19 +49,17 @@ fn default_timeout() -> u64 {
 }
 
 impl AgentConfig {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> std::result::Result<(), ConfigError> {
         if self.timeout == 0 || self.instructions.as_os_str().is_empty() {
             return Err(ConfigError::Invalid(
                 "[agent] requires non-empty instructions and a positive timeout in seconds",
-            )
-            .into());
+            ));
         }
         Ok(())
     }
 
     pub(crate) fn script_path(path: &Path) -> Result<PathBuf> {
-        let path = regular_file(path)
-            .map_err(|e| crate::error::with_context(e, "invalid agent script"))?;
+        let path = regular_file(path).map_err(|e| with_context(e, "invalid agent script"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -81,8 +78,7 @@ impl AgentConfig {
 fn read_policy(path: &Path) -> Result<(PathBuf, String)> {
     let path =
         regular_file(path).map_err(|e| with_context(e, "cannot locate agent instructions"))?;
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| crate::error::Operation::Instructions.failed(e))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| Operation::Instructions.failed(e))?;
     if text.trim().is_empty() {
         return Err(AgentError::EmptyInstructions.into());
     }
@@ -110,7 +106,7 @@ fn build_prompt(config: &AgentConfig, context: &str) -> Result<String> {
 fn regular_file(path: &Path) -> Result<PathBuf> {
     let path = path
         .canonicalize()
-        .map_err(|e| crate::error::Operation::AgentFile.failed(e))?;
+        .map_err(|e| Operation::AgentFile.failed(e))?;
     if !path.metadata()?.is_file() {
         return Err(AgentError::ExpectedFile.into());
     }
@@ -179,7 +175,7 @@ mod unix {
         let prompt = build_prompt(config, context)?;
         let root = workspace
             .canonicalize()
-            .map_err(|e| crate::error::Operation::Workspace.failed(e))?;
+            .map_err(|e| Operation::Workspace.failed(e))?;
         if !root.metadata()?.is_dir() {
             return Err(AgentError::Workspace.into());
         }
@@ -193,11 +189,10 @@ mod unix {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| crate::error::Operation::Script.failed(e))?;
+            .map_err(|e| Operation::Script.failed(e))?;
         let limit = Duration::from_secs(config.timeout);
-        let (response, input_error) = exchange(&mut child, prompt.as_bytes(), start, limit)
-            .map_err(|e| {
-                let mut error = e;
+        let (mut response, input_error) = exchange(&mut child, prompt.as_bytes(), start, limit)
+            .map_err(|mut error| {
                 if let Err(kill) = kill_process_group(Pid::from_child(&child), Signal::KILL)
                     && kill != rustix::io::Errno::SRCH
                 {
@@ -211,25 +206,21 @@ mod unix {
                 }
                 error
             })?;
-        let std::process::Output {
-            status,
-            stdout: bytes,
-            stderr: mut diagnostics,
-        } = response;
-        if !status.success() {
-            let truncated = diagnostics.len() > 8192;
-            diagnostics.truncate(8192);
-            return Err(AgentError::Failed(AgentFailure {
-                status,
-                stderr: diagnostics,
+        if !response.status.success() {
+            let truncated = response.stderr.len() > 8192;
+            response.stderr.truncate(8192);
+            return Err(AgentError::from(AgentFailure {
+                status: response.status,
+                stderr: response.stderr,
                 truncated,
             })
             .into());
         }
         if let Some(error) = input_error {
-            return Err(crate::error::Operation::Transport.failed(error));
+            return Err(Operation::Transport.failed(error));
         }
-        let output = String::from_utf8(bytes).map_err(|e| AgentError::Encoding(e.utf8_error()))?;
+        let output =
+            String::from_utf8(response.stdout).map_err(|e| AgentError::Encoding(e.utf8_error()))?;
         Ok(AgentResult {
             output,
             duration: start.elapsed(),
@@ -300,7 +291,7 @@ mod unix {
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(crate::error::Operation::Transport.failed(e)),
+                    Err(e) => return Err(Operation::Transport.failed(e)),
                 }
             }
             if writer.is_none()

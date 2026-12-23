@@ -25,6 +25,7 @@ pub(crate) fn markdown_blobs(path: &Path, tip: &str) -> Result<Vec<(PathBuf, Str
         notes.push((
             PathBuf::from(name),
             String::from_utf8(bytes).map_err(|e| DocumentError::Encoding {
+                note: crate::error::note_label(Path::new(name)),
                 path: name.into(),
                 source: e.utf8_error(),
             })?,
