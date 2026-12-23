@@ -3,7 +3,7 @@ mod command;
 mod diff;
 mod inspect;
 mod write;
-pub(crate) use diff::{markdown_blobs, scan_diff};
+pub(crate) use diff::{ancestor, commit_id, markdown_blobs, scan_diff};
 pub use write::{commit_changes, create_branch, create_worktree, merge_into_integrate};
 
 /// Outcome of publishing a validated documentation candidate.

@@ -76,6 +76,8 @@ fn workflow_commands_trace_only_the_planned_calls() {
             ]
         );
         assert!(calls.contains(&"git::committed_diff"));
+        // Progress moves only after the merge.
+        assert_eq!(calls.last(), Some(&"state::advance"));
     }
 }
 

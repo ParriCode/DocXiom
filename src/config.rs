@@ -1,32 +1,44 @@
 //! Persistent configuration shared by the CLI.
 //!
-//! The singleton loads TOML once. Callers hold a write lock while applying a
-//! change: validate the input, update memory, then save. Failed saves restore
-//! the previous in-memory state. Repository inspection never changes Git files.
+//! Each change validates the input, updates memory and then saves. Failed saves
+//! restore the previous in-memory state. Repository inspection never changes Git files.
 //!
-//! The configuration file is relative to the process working directory.
-//! Locking coordinates threads in this process; concurrent CLI writers are
-//! not supported yet.
+//! The CLI reads [`CONFIG_PATH`] relative to the process working directory.
+//! Progress and metrics are stored beside that file. Concurrent writers are
+//! not supported.
 //!
 //! On disk, all entries use `[[repositories]]`; `knowledge_base = true`
 //! marks the knowledge repository. Loading separates that path from code
 //! repositories; [`DocxiomConfig::save`] reconstructs the marked entry.
 
-use crate::git::repository_root;
 use crate::{
     Result,
-    error::{ConfigError, DocXiomError, Operation, with_secondary},
+    agent::AgentConfig,
+    error::{ConfigError, Operation},
+    git::repository_root,
+    storage::{replace_file, toml_line},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
-    sync::{OnceLock, RwLock},
 };
 
-static CONFIG: OnceLock<Result<RwLock<DocxiomConfig>>> = OnceLock::new();
+/// Configuration file used by the CLI, relative to the working directory.
+pub const CONFIG_PATH: &str = ".docxiom/config.toml";
+
+/// One agent setting to change.
+#[derive(Debug)]
+pub enum AgentOption {
+    /// Trusted executable.
+    Script(PathBuf),
+    /// Policy file, or `default` for the bundled policy.
+    Instructions(PathBuf),
+    /// Maximum execution time in seconds.
+    Timeout(u64),
+}
 
 /// Code repositories and a separate knowledge repository path.
 ///
@@ -36,9 +48,13 @@ static CONFIG: OnceLock<Result<RwLock<DocxiomConfig>>> = OnceLock::new();
 /// and rollback performed by [`Self::add_repository`] and [`Self::set_database`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DocxiomConfig {
+    /// Custom progress file. Relative paths resolve from the launching directory.
+    /// Use [`Self::state_path`] to apply the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PathBuf>,
     /// Optional external agent. Loading settings never runs the script.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<crate::agent::AgentConfig>,
+    pub agent: Option<AgentConfig>,
     /// Code sources in registration order, excluding the knowledge repository.
     #[serde(default, rename = "repositories")]
     pub git_repositories: Vec<Repository>,
@@ -52,20 +68,6 @@ pub struct DocxiomConfig {
 }
 
 impl DocxiomConfig {
-    /// Return the process-wide configuration, loaded on first access.
-    ///
-    /// Callers acquire a read lock to inspect state or a write lock to change
-    /// and save it. Initialization failures are cached until process exit.
-    ///
-    /// # Errors
-    ///
-    /// Returns the cached read or TOML decoding error if initialization fails.
-    pub fn instance() -> std::result::Result<&'static RwLock<Self>, &'static DocXiomError> {
-        CONFIG
-            .get_or_init(|| Self::load_config(".docxiom/config.toml").map(RwLock::new))
-            .as_ref()
-    }
-
     /// Read and deserialize configuration, creating an empty file if absent.
     ///
     /// Missing parent directories are created before initializing the file.
@@ -125,10 +127,7 @@ impl DocxiomConfig {
     fn parse_config(path: &Path, contents: &str) -> Result<Self> {
         let mut config: Self = toml::from_str(contents).map_err(|error| {
             // The default TOML diagnostic can quote secrets from the input.
-            let line = error
-                .span()
-                .and_then(|span| contents.get(..span.start))
-                .map(|before| before.bytes().filter(|&b| b == b'\n').count() + 1);
+            let line = toml_line(&error, contents);
             ConfigError::Toml {
                 location: line.map(|n| format!(" at line {n}")).unwrap_or_default(),
                 path: path.to_owned(),
@@ -156,6 +155,13 @@ impl DocxiomConfig {
             agent.validate()?;
         }
         use ConfigError::Invalid;
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return Err(Invalid("state needs a non-empty file path"));
+        }
         let mut paths = HashSet::new();
         let mut marked = false;
         for repo in &self.git_repositories {
@@ -178,36 +184,93 @@ impl DocxiomConfig {
     }
 
     /// Validate and persist one agent setting without launching the script.
-    /// Paths are stored as absolute paths. `instructions default` restores
-    /// the bundled policy without touching the previous file.
+    /// Paths are stored as absolute paths. Selecting `default` instructions
+    /// restores the bundled policy without touching the previous file.
     ///
     /// # Errors
-    /// Rejects unknown settings, invalid files and nonpositive timeouts.
+    /// Rejects invalid files and timeouts that TOML cannot represent or that are zero.
     /// A failed save restores the previous agent settings.
-    pub fn set_agent_option(&mut self, option: &str, value: &std::ffi::OsStr) -> Result<()> {
-        use crate::agent::AgentConfig;
+    pub fn set_agent_option(&mut self, option: AgentOption) -> Result<()> {
         let mut agent = self.agent.clone().unwrap_or_default();
         match option {
-            "script" => agent.script = AgentConfig::script_path(Path::new(value))?,
-            "instructions" if value == "default" => agent.instructions = "default".into(),
-            "instructions" => agent.instructions = AgentConfig::policy_path(Path::new(value))?,
-            "timeout" => {
-                agent.timeout = value
-                    .to_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .filter(|&n| n > 0 && n <= i64::MAX as u64)
-                    .ok_or(ConfigError::InvalidOption(
-                        "agent timeout requires a positive whole number of seconds",
-                    ))?
+            AgentOption::Script(path) => agent.script = AgentConfig::script_path(&path)?,
+            AgentOption::Instructions(path) if path == Path::new("default") => {
+                agent.instructions = path
             }
-            _ => {
+            AgentOption::Instructions(path) => {
+                agent.instructions = AgentConfig::policy_path(&path)?
+            }
+            AgentOption::Timeout(seconds) if (1..=i64::MAX as u64).contains(&seconds) => {
+                agent.timeout = seconds
+            }
+            AgentOption::Timeout(_) => {
                 return Err(ConfigError::InvalidOption(
-                    "expected agent script, instructions, timeout or show",
+                    "agent timeout requires a positive whole number of seconds",
                 )
                 .into());
             }
         }
         self.update_and_save(|config| config.agent = Some(agent))
+    }
+
+    /// Return the directory for review measurements, beside the configuration file.
+    pub fn metrics_path(&self) -> PathBuf {
+        self.config_path.with_file_name("metrics")
+    }
+
+    /// Return the progress file: the configured path, or `state.toml` beside
+    /// the configuration file. The file may not exist yet.
+    pub fn state_path(&self) -> PathBuf {
+        self.state
+            .clone()
+            .unwrap_or_else(|| self.config_path.with_file_name("state.toml"))
+    }
+
+    /// Select and persist the progress file. `default` restores `state.toml`
+    /// beside the configuration file.
+    ///
+    /// Stores an absolute path. The file may be absent, but its directory must
+    /// exist. Progress is never moved, created or deleted by this method.
+    ///
+    /// # Errors
+    /// Rejects directories, the configuration file, inaccessible directories
+    /// and existing files that do not contain valid progress. A failed save
+    /// restores the previous location.
+    pub fn set_state_path(&mut self, path: &Path) -> Result<()> {
+        let selected = if path == Path::new("default") {
+            None
+        } else {
+            Some(self.resolve_state(path)?)
+        };
+        self.update_and_save(|config| config.state = selected)
+    }
+
+    fn resolve_state(&self, path: &Path) -> Result<PathBuf> {
+        let failed = |e| Operation::StateLocation.failed(e);
+        let resolved = match fs::canonicalize(path) {
+            Ok(existing) => existing,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let name = path
+                    .file_name()
+                    .ok_or(ConfigError::StatePath("The path has no file name."))?;
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                return Ok(fs::canonicalize(parent).map_err(failed)?.join(name));
+            }
+            Err(e) => return Err(failed(e)),
+        };
+        if !fs::metadata(&resolved).map_err(failed)?.is_file() {
+            return Err(ConfigError::StatePath("The path is not a regular file.").into());
+        }
+        // An empty configuration file would otherwise pass as empty progress.
+        if fs::canonicalize(&self.config_path).is_ok_and(|config| config == resolved) {
+            return Err(ConfigError::StatePath("The path is the configuration file.").into());
+        }
+        // Integrations replace this file, so never accept unrelated content.
+        crate::state::State::load(&resolved)?;
+        Ok(resolved)
     }
 
     /// Register a local Git repository and persist the updated configuration.
@@ -346,33 +409,7 @@ impl DocxiomConfig {
         }
         stored.validate()?;
         let contents = toml::to_string_pretty(&stored).map_err(ConfigError::Serialize)?;
-        let temporary = self.config_path.with_extension("toml.tmp");
-        let temp_error = |stage, e| Operation::SaveSettings(stage, temporary.clone()).failed(e);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|e| temp_error("create temporary configuration file", e))?;
-        let result = (|| {
-            file.write_all(contents.as_bytes())
-                .map_err(|e| temp_error("write temporary configuration file", e))?;
-            file.sync_all()
-                .map_err(|e| temp_error("flush temporary configuration file to disk", e))?;
-            drop(file);
-            fs::rename(&temporary, &self.config_path).map_err(|e| {
-                Operation::SaveSettings("replace configuration file", self.config_path.clone())
-                    .failed(e)
-            })
-        })();
-        result.map_err(|primary| match fs::remove_file(&temporary) {
-            Ok(()) => primary,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => primary,
-            Err(cleanup) => with_secondary(
-                primary,
-                "could not remove temporary configuration file",
-                cleanup,
-            ),
-        })
+        replace_file(&self.config_path, &contents, Operation::SaveSettings)
     }
 }
 

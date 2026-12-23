@@ -11,6 +11,7 @@ dependencies = [
  "errxiom",
  "rustix",
  "serde",
+ "serde_json",
  "serde_toon",
  "tempfile",
  "thiserror 2.0.24",

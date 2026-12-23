@@ -229,7 +229,8 @@ fn failed_replacement_removes_own_temporary_file() {
     fs::remove_file(f.config_path()).unwrap();
     fs::create_dir(f.config_path()).unwrap();
     let error = config.add_repository(f.repository("new")).unwrap_err();
-    assert!(error.to_string().contains("replace configuration"));
+    let text = error.to_string();
+    assert!(text.contains("replace file") && text.contains("config.toml\""));
     assert!(config.git_repositories.is_empty());
     assert!(!f.config_path().with_extension("toml.tmp").exists());
     assert!(f.config_path().is_dir());

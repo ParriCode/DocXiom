@@ -1,5 +1,5 @@
 //! Committed history and tree comparisons.
-use super::command::{execute_git, git_text};
+use super::command::{execute_git, git_failure, git_text, invoke};
 use crate::{
     Result,
     error::{DocumentError, GitError},
@@ -72,7 +72,7 @@ pub(crate) fn scan_diff(
 }
 use std::path::{Path, PathBuf};
 /// Resolve one revision before constructing ranges or passing arguments to diff.
-pub(super) fn commit_id(path: &Path, revision: &str) -> Result<String> {
+pub(crate) fn commit_id(path: &Path, revision: &str) -> Result<String> {
     if revision.is_empty() || revision.starts_with('-') || revision.contains(':') {
         return Err(GitError::InvalidInput("invalid commit revision").into());
     }
@@ -85,6 +85,16 @@ pub(super) fn commit_id(path: &Path, revision: &str) -> Result<String> {
             &format!("{revision}^{{commit}}"),
         ],
     )
+}
+
+/// Check whether `b` is `a` or descends from it.
+pub(crate) fn ancestor(path: &Path, a: &str, b: &str) -> Result<bool> {
+    let out = invoke(path, &["merge-base", "--is-ancestor", a, b])?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_failure(path, "merge-base", &out)),
+    }
 }
 
 /// List full commit IDs reachable from `source` but absent from `integrated`.

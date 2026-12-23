@@ -4,7 +4,7 @@ use super::{
     MergeResult, RepositoryStatus,
     command::{execute_git, git_failure, git_text, invoke},
     current_branch,
-    diff::{commit_id, paths},
+    diff::{ancestor, commit_id, paths},
     repository_root, repository_status,
 };
 use crate::error::{with_context, with_secondary};
@@ -173,6 +173,20 @@ fn file_name<'a>(root: &Path, file: &'a Path, staged: &[PathBuf]) -> Result<Opti
     Ok(Some(name))
 }
 
+fn staged_paths(root: &Path) -> Result<Vec<PathBuf>> {
+    paths(&execute_git(
+        root,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--",
+        ],
+    )?)
+}
+
 /// Commit only the listed relative paths in a DocXiom agent worktree.
 /// Returns the full commit ID or `None` if no selected content changed.
 /// Uses a process-local DocXiom identity and literal pathspecs.
@@ -193,17 +207,7 @@ pub fn commit_changes(worktree: &Path, files: &[PathBuf], message: &str) -> Resu
     if repository_status(&root)? == RepositoryStatus::Conflicted {
         return Err(invalid("resolve conflicts before committing"));
     }
-    let staged = paths(&execute_git(
-        &root,
-        &[
-            "diff",
-            "--cached",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            "--",
-        ],
-    )?)?;
+    let staged = staged_paths(&root)?;
     if staged.iter().any(|p| !files.contains(p)) {
         return Err(invalid("unrelated staged changes in agent worktree"));
     }
@@ -216,17 +220,7 @@ pub fn commit_changes(worktree: &Path, files: &[PathBuf], message: &str) -> Resu
     if add.len() > 2 {
         execute_git(&root, &add)?;
     }
-    let selected = paths(&execute_git(
-        &root,
-        &[
-            "diff",
-            "--cached",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            "--",
-        ],
-    )?)?;
+    let selected = staged_paths(&root)?;
     if selected.is_empty() {
         return Ok(None);
     }
@@ -242,15 +236,6 @@ pub fn commit_changes(worktree: &Path, files: &[PathBuf], message: &str) -> Resu
     }
     execute_git(&root, &commit)?;
     commit_id(&root, "HEAD").map(Some)
-}
-
-fn ancestor(path: &Path, a: &str, b: &str) -> Result<bool> {
-    let out = invoke(path, &["merge-base", "--is-ancestor", a, b])?;
-    match out.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(git_failure(path, "merge-base", &out)),
-    }
 }
 
 /// Publish a validated candidate by fast-forwarding `integrate` with an

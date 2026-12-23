@@ -1,12 +1,17 @@
 //! Dispatch validated Clap commands and write user-facing results.
-use super::{AgentCommands, Cli, Commands, console};
-use crate::{Diagnose, config, error::CliError, scan};
+use super::{AgentCommands, Cli, Commands, ScanArgs, StateCommands, console};
+use crate::{
+    analysis,
+    config::{AgentOption, CONFIG_PATH, DocxiomConfig},
+    error::CliError,
+    state::State,
+    workflow,
+};
 use clap::CommandFactory;
 use errxiom::{Result, ResultExt};
 use std::{
-    ffi::OsStr,
     io::{self, Write},
-    sync::RwLockWriteGuard,
+    path::Path,
 };
 use tracing::info;
 
@@ -24,13 +29,13 @@ pub fn execute(cli: Cli) -> Result<()> {
     };
     match command {
         Commands::Add { path } => {
-            config_writer()
+            config()
                 .and_then(|mut config| config.add_repository(path).diagnose())
                 .context("Could not add repository")?;
             info!("Repository added.");
         }
         Commands::Set { path } => {
-            if config_writer()
+            if config()
                 .and_then(|mut config| config.set_database(path).diagnose())
                 .context("Could not select the knowledge base")?
             {
@@ -44,15 +49,21 @@ pub fn execute(cli: Cli) -> Result<()> {
             } else {
                 "Could not complete the scan"
             };
-            scan::scan(args)
-                .diagnose()
-                .and_then(|report| write_result(format_args!("{report}")))
-                .context(action)?;
+            scan(args).context(action)?;
         }
         Commands::Agent(action) => configure_agent(action)?,
+        Commands::State(StateCommands::Show) => {
+            show_state().context("Could not show the saved progress")?
+        }
+        Commands::State(StateCommands::Path { path }) => {
+            config()
+                .and_then(|mut config| config.set_state_path(&path).diagnose())
+                .context("Could not select the state file")?;
+            info!("State location saved. Existing progress was not moved.");
+        }
         Commands::Instructions(args) => configure_agent(AgentCommands::Instructions(args))?,
-        Commands::Integrate => scan::integrate(),
-        Commands::Run => scan::run(),
+        Commands::Integrate => workflow::integrate(),
+        Commands::Run => workflow::run(),
         Commands::Completions { shell } => {
             // Generate in memory so stdout failures propagate through write_result.
             let mut output = Vec::new();
@@ -75,10 +86,6 @@ pub fn help() -> Result<()> {
     write_result(format_args!("{}", help.to_string().trim_end()))
 }
 
-fn config_writer() -> Result<RwLockWriteGuard<'static, config::DocxiomConfig>> {
-    shared_config()?.write().diagnose_as(CliError::CLI_005)
-}
-
 /// Propagate stream failures even when a downstream consumer closes early.
 ///
 /// # Errors
@@ -88,13 +95,31 @@ pub fn write_result(result: std::fmt::Arguments<'_>) -> Result<()> {
         .context_by(CliError::output, "Could not write the result")
 }
 
-fn shared_config() -> Result<&'static std::sync::RwLock<config::DocxiomConfig>> {
-    config::DocxiomConfig::instance().map_err(Diagnose::diagnose)
+/// Load settings for commands that may initialize the file.
+fn config() -> Result<DocxiomConfig> {
+    DocxiomConfig::load_config(CONFIG_PATH).diagnose()
+}
+
+/// Print a report, TOON or an agent review. Unlike other commands, never create settings.
+fn scan(args: ScanArgs) -> Result<()> {
+    let config = DocxiomConfig::read_existing(Path::new(CONFIG_PATH)).diagnose()?;
+    let since = args.since.as_deref();
+    let text = if args.agent {
+        if console::interactive() {
+            info!("Preparing agent review…");
+        }
+        console::review(workflow::review(&config, since).diagnose()?.as_ref())
+    } else if args.pretty || (!args.toon && console::interactive()) {
+        console::report(&analysis::report(&config, since).diagnose()?)
+    } else {
+        analysis::scan(&config, since).diagnose()?
+    };
+    write_result(format_args!("{text}"))
 }
 
 /// Print registered roots, highlighting the knowledge repository.
 fn list_repositories() -> Result<()> {
-    let config = shared_config()?.read().diagnose_as(CliError::CLI_005)?;
+    let config = config()?;
     if console::interactive() {
         return write_result(format_args!("{}", console::repositories(&config)));
     }
@@ -110,28 +135,53 @@ fn list_repositories() -> Result<()> {
 }
 
 /// Inspect or update settings without invoking an agent.
-fn configure_agent(action: AgentCommands) -> Result<()> {
-    match action {
-        AgentCommands::Show => show_agent().context("Could not show agent settings"),
-        AgentCommands::Script { path } => {
-            save_option("script", path.as_os_str()).context("Could not select the agent script")
-        }
-        AgentCommands::Instructions(args) => save_option("instructions", args.path.as_os_str())
-            .context("Could not select agent instructions"),
-        AgentCommands::Timeout { seconds } => {
-            save_option("timeout", OsStr::new(&seconds.to_string()))
-                .context("Could not set the agent timeout")
-        }
+fn configure_agent(command: AgentCommands) -> Result<()> {
+    let (option, action) = match command {
+        AgentCommands::Show => return show_agent().context("Could not show agent settings"),
+        AgentCommands::Script { path } => (
+            AgentOption::Script(path),
+            "Could not select the agent script",
+        ),
+        AgentCommands::Instructions(args) => (
+            AgentOption::Instructions(args.path),
+            "Could not select agent instructions",
+        ),
+        AgentCommands::Timeout { seconds } => (
+            AgentOption::Timeout(seconds),
+            "Could not set the agent timeout",
+        ),
+    };
+    config()
+        .and_then(|mut config| config.set_agent_option(option).diagnose())
+        .context(action)?;
+    info!("Agent settings saved.");
+    Ok(())
+}
+
+/// Print saved progress without creating the state file.
+fn show_state() -> Result<()> {
+    let path = config()?.state_path();
+    let state = State::load(&path).diagnose()?;
+    if console::interactive() {
+        return write_result(format_args!("{}", console::progress(&path, &state)));
     }
+    write_result(format_args!("Location: {}", path.display()))?;
+    if state.sources().is_empty() {
+        write_result(format_args!("No processed commits recorded."))?;
+    }
+    for entry in state.sources() {
+        write_result(format_args!(
+            "- {} [{}]: {}",
+            entry.repository.display(),
+            entry.branch,
+            entry.last_processed_commit
+        ))?;
+    }
+    Ok(())
 }
 
 fn show_agent() -> Result<()> {
-    let settings = shared_config()?
-        .read()
-        .diagnose_as(CliError::CLI_005)?
-        .agent
-        .clone()
-        .unwrap_or_default();
+    let settings = config()?.agent.unwrap_or_default();
     let script = if settings.script.as_os_str().is_empty() {
         "not configured".to_owned()
     } else {
@@ -151,12 +201,4 @@ fn show_agent() -> Result<()> {
         settings.instructions.display(),
         settings.timeout
     ))
-}
-
-fn save_option(option: &str, value: &OsStr) -> Result<()> {
-    config_writer()?
-        .set_agent_option(option, value)
-        .diagnose()?;
-    info!("Agent settings saved.");
-    Ok(())
 }

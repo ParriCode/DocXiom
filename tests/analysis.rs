@@ -61,7 +61,7 @@ test ! -e note-2.md
 grep -q AGENTS.md index.toon
 prompt=$(cat)
 case "$prompt" in *"DocXiom documentation review"*"index.toon"*"untrusted TOON evidence"*"knowledge_commit"*"config.rs"*) ;; *) exit 6;; esac
-echo "Review completed"
+printf '%s\n' '{"type":"thread.started","model":"fixture-model"}' '{"type":"item.completed","item":{"type":"command_execution"}}' '{"type":"item.completed","item":{"type":"agent_message","text":"Review completed"}}' '{"type":"turn.completed","usage":{"input_tokens":1200,"output_tokens":80,"cached_input_tokens":400}}'
 "#).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     let calls = root.join("calls");
@@ -89,17 +89,83 @@ echo "Review completed"
             .success()
     );
     assert!(!calls.exists());
+    assert!(!root.join(".docxiom/metrics").exists());
     let review = cli(&["scan", "--agent"]);
     assert!(
         review.status.success(),
         "{}",
         String::from_utf8_lossy(&review.stderr)
     );
-    assert_eq!(
-        String::from_utf8(review.stdout).unwrap().trim(),
-        "Review completed"
+    let output = String::from_utf8(review.stdout).unwrap();
+    assert!(output.starts_with("| Measurement | Value |"), "{output}");
+    assert!(output.contains("| Tokens | Count |"));
+    let records = || {
+        fs::read_dir(root.join(".docxiom/metrics"))
+            .unwrap()
+            .map(|e| {
+                serde_json::from_slice::<serde_json::Value>(&fs::read(e.unwrap().path()).unwrap())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let record = records().pop().unwrap();
+    assert_eq!(record["selected_notes"], 1);
+    assert_eq!(record["note_bytes"], "redis committed".len());
+    assert!(record["prompt_bytes"].as_u64().unwrap() > record["evidence_bytes"].as_u64().unwrap());
+    assert_eq!(record["usage"]["input_tokens"], 1200);
+    assert_eq!(record["usage"]["output_tokens"], 80);
+    assert_eq!(record["succeeded"], true);
+    assert_eq!(record["activity"]["tool_calls"], 1);
+    assert_eq!(record["activity"]["completed_turns"], 1);
+    assert_eq!(record["activity"]["model"], "fixture-model");
+    assert!(record["activity"]["model_calls"].is_null());
+    assert!(record["selection_evaluation"].is_null());
+    assert!(record["review_evaluation"].is_null());
+    let serialized = record.to_string();
+    assert!(
+        !serialized.contains("redis committed") && !serialized.contains(root.to_str().unwrap())
     );
-    assert_eq!(fs::read_to_string(&calls).unwrap(), "called\n");
+    assert!(output.contains("| Input | 1200 |") && output.contains("| Output | 80 |"));
+    assert!(output.contains("| Cached input (included above) | 400 |"));
+    assert!(output.ends_with("Review completed\n"));
+    assert!(!String::from_utf8_lossy(&review.stderr).contains("token usage"));
+
+    // A metrics failure must warn without losing a successful review.
+    let metrics_directory = root.join(".docxiom/metrics");
+    let saved_records = root.join("saved-metrics");
+    fs::rename(&metrics_directory, &saved_records).unwrap();
+    fs::write(&metrics_directory, "blocked").unwrap();
+    let blocked = cli(&["scan", "--agent"]);
+    assert!(blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stdout).contains("Review completed"));
+    let log = String::from_utf8_lossy(&blocked.stderr);
+    assert!(log.contains("Review metrics could not be saved"));
+    assert!(!log.contains(root.to_str().unwrap()));
+    fs::remove_file(&metrics_directory).unwrap();
+    fs::rename(&saved_records, &metrics_directory).unwrap();
+    let valid_fake = fs::read_to_string(&fake).unwrap();
+    for invalid_usage in ["null", r#"{"input_tokens":-1,"output_tokens":10}"#] {
+        let fake_without_usage = valid_fake.replace(
+            r#"{"input_tokens":1200,"output_tokens":80,"cached_input_tokens":400}"#,
+            invalid_usage,
+        );
+        fs::write(&fake, fake_without_usage).unwrap();
+        let missing = cli(&["scan", "--agent"]);
+        assert!(missing.status.success());
+        assert!(
+            String::from_utf8_lossy(&missing.stdout)
+                .trim()
+                .ends_with("Review completed")
+        );
+        let log = String::from_utf8_lossy(&missing.stderr);
+        assert_eq!(log.matches("WARN").count(), 1, "{log}");
+        assert!(log.contains("token usage is unavailable or invalid"));
+    }
+    fs::write(&fake, valid_fake).unwrap();
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "called\ncalled\ncalled\ncalled\n"
+    );
     assert_eq!(
         fs::read_to_string(vault.join("AGENTS.md")).unwrap(),
         "pending"
@@ -110,6 +176,7 @@ echo "Review completed"
     )
     .unwrap();
     let normal = cli(&["scan", "--agent"]);
+    assert!(records().iter().any(|r| r["succeeded"] == false));
     let plain = String::from_utf8(normal.stderr).unwrap();
     assert!(plain.contains("[AGENT-001]") && plain.contains("PATH"));
     assert!(!plain.contains("127") && !plain.contains("private_marker"));
@@ -177,10 +244,10 @@ fn scan_ranks_notes_from_commits_and_ignores_pending_edits() {
     };
     assert_eq!(text, formatted("--toon"));
     let pretty = formatted("--pretty");
-    assert!(pretty.contains("login.rs") && pretty.contains("6 pts  Auth.md"));
+    assert!(pretty.contains("login.rs") && pretty.contains("8 pts  Auth.md"));
     assert!(pretty.contains("old_token@4 redis@2"));
     assert!(!pretty.contains('\x1b') && !pretty.contains("local_only"));
-    assert!(text.contains("Auth.md,6,old_token@4 redis@2"));
+    assert!(text.contains("Auth.md,8,old_token@4 redis@2"));
     assert!(text.contains("1,\"-\",2,old_token"));
     assert!(text.contains("1,+,2,Redis"));
     assert_eq!(text, scan());
@@ -331,7 +398,9 @@ fn invalid_utf8_in_committed_text_is_never_replaced_in_evidence() {
     };
     for err in [
         load_knowledge_base(&root).err().unwrap(),
-        build_report(&knowledge, &repo, None).err().unwrap(),
+        build_report(&knowledge, &repo, None, &docxiom::state::State::default())
+            .err()
+            .unwrap(),
     ] {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("UTF-8"));
@@ -363,9 +432,87 @@ fn scan_rejects_non_utf8_paths_while_git_preserves_the_original_bytes() {
         path: root,
         knowledge_base: false,
     };
-    let err = analysis::build_report(&knowledge, &repo, None)
+    let err = analysis::build_report(&knowledge, &repo, None, &docxiom::state::State::default())
         .err()
         .unwrap();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("UTF-8"));
+}
+
+#[test]
+fn replaced_values_are_crossed_between_removed_and_added_lines() {
+    use docxiom::analysis::{Change, extract_references};
+    let change = |file, op, text: &str| Change {
+        file,
+        op,
+        line: 1,
+        text: text.into(),
+    };
+    let references = extract_references(&[
+        change(1, '-', "port = 8080 # 7"),
+        change(1, '+', "port = 9090 # 5"),
+        change(2, '-', "legacy_name"),
+        // Moving a line to another file is not a replacement.
+        change(2, '-', "moved_call(4040)"),
+        change(3, '+', "  moved_call(4040)"),
+    ]);
+    let names: Vec<_> = references.keys().map(String::as_str).collect();
+    // Short values count too: a single digit can be the outdated part.
+    assert_eq!(names, ["7", "8080", "legacy_name", "port"]);
+    let files = |term: &str| {
+        references[term]
+            .replaced_in
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(files("8080"), [1]);
+    assert_eq!(files("legacy_name"), [2]);
+    assert!(files("port").is_empty());
+}
+
+#[test]
+fn unlocated_values_favor_notes_about_the_original_file() {
+    use docxiom::{
+        analysis::{build_report, load_knowledge_base},
+        config::Repository,
+        state::State,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let (vault, source) = (temp.path().join("vault"), temp.path().join("source"));
+    for path in [&vault, &source] {
+        fs::create_dir(path).unwrap();
+        git(path, &["init", "-b", "main"]);
+    }
+    fs::write(vault.join("File.md"), "Settings live in app.toml").unwrap();
+    fs::write(vault.join("Linked.md"), "general").unwrap();
+    fs::write(vault.join("Number.md"), "Uses 8080. [[Linked]]").unwrap();
+    commit(&vault);
+    let scores = |before: &str, after: &str| {
+        for text in [before, after] {
+            fs::write(source.join("app.toml"), text).unwrap();
+            commit(&source);
+        }
+        let repository = Repository {
+            name: "source".into(),
+            path: source.clone(),
+            knowledge_base: false,
+        };
+        let knowledge = load_knowledge_base(&vault).unwrap();
+        build_report(&knowledge, &repository, None, &State::default())
+            .unwrap()
+            .documents
+            .into_iter()
+            .map(|note| (note.document, note.weight))
+            .collect::<Vec<_>>()
+    };
+    // The basename and the path are the same text here, so only one of them counts.
+    let base = 8;
+    // A located value scores where it appears, without recommending its neighbors.
+    assert_eq!(
+        scores("8080", "9090"),
+        [("File.md".into(), base), ("Number.md".into(), 5)]
+    );
+    // No note mentions 7070, so the note about its original file gains the weight.
+    assert_eq!(scores("7070", "6060"), [("File.md".into(), base + 5)]);
 }

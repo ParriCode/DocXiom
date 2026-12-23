@@ -116,10 +116,76 @@ fn regular_file(path: &Path) -> Result<PathBuf> {
 /// Result of a successful script invocation.
 #[derive(Debug)]
 pub struct AgentResult {
-    /// UTF-8 stdout, including any trailing newline.
+    /// UTF-8 review text, including any trailing newline, extracted from the envelope when present.
     pub output: String,
     /// Elapsed time from launch through process completion.
     pub duration: Duration,
+    /// Provider-reported token counts, absent when the adapter did not supply valid usage.
+    pub usage: Option<AgentUsage>,
+    /// Exact UTF-8 bytes delivered on stdin, including policy and evidence.
+    pub prompt_bytes: usize,
+    /// Optional provider identity and event counters.
+    pub activity: AgentActivity,
+}
+
+/// Token counts reported by the provider. Cached input is a subset of input tokens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentUsage {
+    /// Total input tokens, including cached input.
+    pub input_tokens: u64,
+    /// Generated output tokens.
+    pub output_tokens: u64,
+    /// Input tokens served from cache, when reported.
+    pub cached_input_tokens: Option<u64>,
+}
+
+/// Facts explicitly reported by an adapter. Missing facts remain unknown.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct AgentActivity {
+    /// Model identity when explicitly reported by the provider.
+    pub model: Option<String>,
+    /// Completed tool executions, distinct from model requests.
+    pub tool_calls: Option<u64>,
+    /// Completed agent turns, distinct from model requests.
+    pub completed_turns: Option<u64>,
+    /// Model requests, only when the adapter can actually observe them.
+    pub model_calls: Option<u64>,
+}
+
+/// Adapter response envelope. Legacy plain-text scripts remain supported.
+#[derive(Deserialize)]
+struct AdapterResponse {
+    docxiom_agent: u8,
+    review: String,
+    #[serde(default)]
+    usage: serde_json::Value,
+    #[serde(default)]
+    activity: AgentActivity,
+}
+
+fn read_response(output: String) -> (String, Option<AgentUsage>, AgentActivity) {
+    let (review, usage, activity) = match serde_json::from_str::<AdapterResponse>(&output) {
+        Ok(response) if response.docxiom_agent == 1 => {
+            let usage = serde_json::from_value::<AgentUsage>(response.usage)
+                .ok()
+                .filter(|u| u.cached_input_tokens.is_none_or(|n| n <= u.input_tokens));
+            let mut activity = response.activity;
+            activity.model = activity.model.filter(|m| {
+                !m.is_empty()
+                    && m.len() <= 80
+                    && m.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
+            });
+            (response.review, usage, activity)
+        }
+        _ => (output, None, AgentActivity::default()),
+    };
+    if usage.is_none() {
+        tracing::warn!(
+            "Agent token usage is unavailable or invalid; review output is still available."
+        );
+    }
+    (review, usage, activity)
 }
 
 pub use crate::error::AgentFailure;
@@ -129,6 +195,8 @@ pub use crate::error::AgentFailure;
 /// Send the bundled or custom UTF-8 policy, review instructions and untrusted
 /// TOON to stdin. The script runs in the absolute `DOCXIOM_WORKSPACE` directory
 /// with the caller's environment and permissions. The caller must review any edits even on failure.
+/// JSON adapters may return a versioned review/usage envelope. Missing or invalid
+/// usage emits a warning and leaves the review available. Raw text adapters are supported.
 ///
 /// # Errors
 /// Returns errors for invalid inputs, launch or pipe failures, unsuccessful exit,
@@ -221,8 +289,12 @@ mod unix {
         }
         let output =
             String::from_utf8(response.stdout).map_err(|e| AgentError::Encoding(e.utf8_error()))?;
+        let (output, usage, activity) = read_response(output);
         Ok(AgentResult {
             output,
+            usage,
+            activity,
+            prompt_bytes: prompt.len(),
             duration: start.elapsed(),
         })
     }

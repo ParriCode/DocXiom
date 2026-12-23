@@ -40,6 +40,9 @@ pub enum Commands {
     /// Configure the external review agent.
     #[command(subcommand)]
     Agent(AgentCommands),
+    /// Inspect saved progress or choose where it is stored.
+    #[command(subcommand)]
+    State(StateCommands),
     /// Shortcut for agent instructions.
     Instructions(InstructionsArgs),
     /// Preview one integration cycle.
@@ -57,7 +60,7 @@ pub enum Commands {
 /// Scan options. Without an explicit mode, the terminal determines the format.
 #[derive(Debug, Args)]
 pub struct ScanArgs {
-    /// Compare each source against this revision.
+    /// Compare each source against this revision, ignoring saved progress.
     #[arg(long, value_name = "REV", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub since: Option<String>,
     /// Print a formatted report.
@@ -89,6 +92,19 @@ pub enum AgentCommands {
         /// Positive number of seconds representable in TOML.
         #[arg(value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
         seconds: u64,
+    },
+}
+
+/// Progress file settings. Commands never change recorded commits.
+#[derive(Debug, Subcommand)]
+pub enum StateCommands {
+    /// Display the file location and the last processed commits.
+    Show,
+    /// Select the progress file.
+    Path {
+        /// File path or "default" for state.toml beside the configuration.
+        #[arg(value_name = "PATH|default", value_hint = clap::ValueHint::FilePath)]
+        path: PathBuf,
     },
 }
 
@@ -141,6 +157,10 @@ pub fn arguments(
             "The agent command or its arguments are incomplete or invalid.",
             "Run DocXiom agent --help to check the available settings.",
         ),
+        (_, Some("state")) => (
+            "The state command or its arguments are incomplete or invalid.",
+            "Run DocXiom state --help to check the available settings.",
+        ),
         _ => (
             "The supplied arguments do not match the command.",
             "Run DocXiom help <COMMAND> to check its arguments.",
@@ -152,6 +172,7 @@ pub fn arguments(
         Some("scan") => "Could not start the scan",
         Some("agent") if timeout => "Could not set the agent timeout",
         Some("agent" | "instructions") => "Could not process the agent settings",
+        Some("state") => "Could not process the state settings",
         _ => "Could not process the command",
     };
     CliError::CLI_001

@@ -2,12 +2,12 @@
 #![cfg(unix)]
 use docxiom::{
     agent::{self, AgentConfig},
-    config::DocxiomConfig,
+    config::{AgentOption, DocxiomConfig},
 };
 use std::{
     fs, io,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
+    process::Command,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -30,8 +30,16 @@ impl Fixture {
         let script = self.0.join("agent script.sh");
         let instructions = self.0.join("rules.md");
         fs::write(&instructions, "trusted rules\n").unwrap();
-        fs::write(&script, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let draft = self.0.join("agent script.draft");
+        fs::write(&draft, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        // A child forked by a parallel test inherits files open for writing here,
+        // and Linux refuses to run them (ETXTBSY). Let another process write it.
+        let installed = Command::new("install")
+            .args(["-m", "700"])
+            .args([&draft, &script])
+            .status()
+            .unwrap();
+        assert!(installed.success());
         AgentConfig {
             script,
             instructions,
@@ -103,9 +111,9 @@ fn failed_agent_save_restores_in_memory_settings() {
     let f = Fixture::new();
     let path = f.0.join("config.toml");
     let mut cfg = DocxiomConfig::load_config(&path).unwrap();
-    cfg.set_agent_option("timeout", "15".as_ref()).unwrap();
+    cfg.set_agent_option(AgentOption::Timeout(15)).unwrap();
     fs::write(path.with_extension("toml.tmp"), "occupied").unwrap();
-    assert!(cfg.set_agent_option("timeout", "30".as_ref()).is_err());
+    assert!(cfg.set_agent_option(AgentOption::Timeout(30)).is_err());
     assert_eq!(cfg.agent.unwrap().timeout, 15);
     assert_eq!(
         DocxiomConfig::read_existing(&path)
@@ -205,4 +213,28 @@ fn deadline_covers_blocked_input_and_child_processes() {
     ));
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn adapter_usage_is_validated_without_changing_review_text() {
+    let fixture = Fixture::new();
+    for (usage, valid) in [
+        (r#"{"input_tokens":0,"output_tokens":0}"#, true),
+        (
+            r#"{"input_tokens":9,"output_tokens":3,"cached_input_tokens":10}"#,
+            false,
+        ),
+        (
+            r#"{"input_tokens":9,"output_tokens":"private_marker"}"#,
+            false,
+        ),
+    ] {
+        let body = format!(
+            "cat >/dev/null\nprintf '%s' '{{\"docxiom_agent\":1,\"review\":\"Review completed\",\"usage\":{usage}}}'"
+        );
+        let config = fixture.script(&body);
+        let response = agent::execute(&config, &fixture.0.join("workspace"), "evidence").unwrap();
+        assert_eq!(response.output, "Review completed");
+        assert_eq!(response.usage.is_some(), valid);
+    }
 }

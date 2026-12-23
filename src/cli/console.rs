@@ -1,5 +1,10 @@
 //! Terminal presentation for CLI results. Keep machine output free of decoration.
-use crate::{analysis::ScanReport, config::DocxiomConfig};
+use crate::{
+    analysis::{BaseOrigin, ScanReport},
+    config::DocxiomConfig,
+    state::State,
+    workflow::Review,
+};
 use std::{
     env,
     io::{self, IsTerminal},
@@ -71,6 +76,25 @@ pub(super) fn repositories(config: &DocxiomConfig) -> String {
     rows.join("\n")
 }
 
+pub(super) fn progress(path: &std::path::Path, state: &State) -> String {
+    let mut rows = vec![
+        heading("Progress"),
+        format!("  Location  {}", safe(&path.display().to_string())),
+    ];
+    if state.sources().is_empty() {
+        rows.push("  No processed commits recorded.".into());
+    }
+    for entry in state.sources() {
+        rows.push(format!(
+            "\n  {}  ·  {}\n  {}",
+            paint("1", &safe(&entry.repository.display().to_string())),
+            safe(&entry.branch),
+            entry.last_processed_commit
+        ));
+    }
+    rows.join("\n")
+}
+
 /// Render ranked evidence for the terminal without writing to stdout.
 pub fn report(scan: &ScanReport) -> String {
     let mut rows = vec![
@@ -84,11 +108,16 @@ pub fn report(scan: &ScanReport) -> String {
     for source in &scan.sources {
         let branch = source.branch.as_deref().unwrap_or("detached HEAD");
         rows.push(format!(
-            "\n{}  ·  {}  ·  {:.10} → {:.10}",
+            "\n{}  ·  {}  ·  {:.10} → {:.10}  ·  {}",
             paint("1;36", &safe(&source.repository)),
             safe(branch),
             source.base.as_deref().unwrap_or("empty tree"),
-            source.tip
+            source.tip,
+            match source.base_origin {
+                BaseOrigin::Since => "from --since",
+                BaseOrigin::LastProcessed => "since last processed commit",
+                BaseOrigin::FirstParent => "latest commit only",
+            }
         ));
         if source.files.is_empty() {
             rows.push("  No committed changes.".into());
@@ -146,4 +175,57 @@ pub fn emit(report: errxiom::Diagnosis, verbose: bool) {
     // ErrXiom verbose mode also enables raw Display text, which can include private paths.
     let report = report.verbose(verbose).source_visible(false);
     tracing::error!("{}", report.error_label_visible(false));
+}
+
+/// Render measurements, token usage and the agent response, in that order.
+pub fn review(review: Option<&Review>) -> String {
+    let text = match review {
+        None => "No committed changes to review.".to_owned(),
+        Some(Review { text, metrics }) => {
+            let mut parts = vec![review_metrics(metrics)];
+            parts.extend(metrics.usage.as_ref().map(agent_usage));
+            parts.push(text.clone());
+            parts.join("\n\n")
+        }
+    };
+    if !interactive() {
+        return text;
+    }
+    let lines: Vec<_> = text.trim_end().lines().map(safe).collect();
+    format!("{}\n\n{}", heading("Agent review"), lines.join("\n"))
+}
+
+/// Render provider-reported token counts before the review in both terminals and pipes.
+fn agent_usage(usage: &crate::agent::AgentUsage) -> String {
+    let cached = usage
+        .cached_input_tokens
+        .map_or_else(|| "Unavailable".into(), |n| n.to_string());
+    let uncached = usage
+        .cached_input_tokens
+        .and_then(|n| usage.input_tokens.checked_sub(n))
+        .map_or_else(|| "Unavailable".into(), |n| n.to_string());
+    format!(
+        "| Tokens | Count |\n| --- | ---: |\n| Input | {} |\n| Output | {} |\n| Cached input (included above) | {cached} |\n| Uncached input | {uncached} |",
+        usage.input_tokens, usage.output_tokens
+    )
+}
+
+/// Show local context sizes and measured time independently of token cache usage.
+fn review_metrics(metrics: &crate::metrics::ReviewMetrics) -> String {
+    let prompt = metrics
+        .prompt_bytes
+        .map_or_else(|| "Unavailable".into(), |n| n.to_string());
+    let tools = metrics
+        .activity
+        .tool_calls
+        .map_or_else(|| "Unavailable".into(), |n| n.to_string());
+    let model = metrics.activity.model.as_deref().unwrap_or("Unavailable");
+    format!(
+        "| Measurement | Value |\n| --- | ---: |\n| Model | {model} |\n| Prompt bytes | {prompt} |\n| TOON bytes (included above) | {} |\n| Selected note bytes (separate) | {} |\n| Selected notes | {} |\n| Candidate matches across sources | {} |\n| Tool executions | {tools} |\n| Total milliseconds | {} |",
+        metrics.evidence_bytes,
+        metrics.note_bytes,
+        metrics.selected_notes,
+        metrics.candidate_matches,
+        metrics.total_ms
+    )
 }

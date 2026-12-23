@@ -1,44 +1,6 @@
-//! Read-only scan and warning-only integration previews.
-use crate::{analysis, cli::ScanArgs, config::DocxiomConfig};
-use std::path::Path;
-use tracing::warn;
+//! Warning-only previews of the planned integration. They read and write nothing.
 
-/// Choose a terminal report or machine-readable output. Only --agent runs a script.
-pub(super) fn scan(args: ScanArgs) -> crate::Result<String> {
-    let since = args.since.as_deref();
-    let config = DocxiomConfig::read_existing(Path::new(".docxiom/config.toml"))?;
-    if args.pretty || (!args.toon && !args.agent && crate::cli::console::interactive()) {
-        return Ok(crate::cli::console::report(&analysis::report(
-            &config, since,
-        )?));
-    }
-    if args.agent {
-        #[cfg(unix)]
-        {
-            if crate::cli::console::interactive() {
-                tracing::info!("Preparing agent review…");
-            }
-            let response = analysis::review(&config, since)?;
-            return Ok(if crate::cli::console::interactive() {
-                format!(
-                    "{}\n\n{}",
-                    crate::cli::console::heading("Agent review"),
-                    response
-                        .trim_end()
-                        .lines()
-                        .map(crate::cli::console::safe)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                )
-            } else {
-                response
-            });
-        }
-        #[cfg(not(unix))]
-        return Err(crate::error::AgentError::Unsupported.into());
-    }
-    analysis::scan(&config, since)
-}
+use tracing::warn;
 
 fn preview_scan() {
     warn!("scan skipped in workflow preview");
@@ -69,7 +31,7 @@ fn detect_discrepancies() {
 
 /// Trace one integration. The future workflow must stop on any failure
 /// and block merging if the second scan still reports discrepancies.
-pub(super) fn integrate() {
+pub fn integrate() {
     warn!("integrate is not implemented yet");
     warn!("git::create_branch skipped in workflow preview");
     warn!("git::create_worktree skipped in workflow preview");
@@ -80,6 +42,8 @@ pub(super) fn integrate() {
     preview_scan();
     warn!("git::recheck_revisions skipped in workflow preview");
     warn!("git::merge_into_integrate skipped in workflow preview");
+    // Progress moves last, so any earlier failure keeps the previous commit.
+    warn!("state::advance skipped in workflow preview");
 }
 
 /// Apply agent edits to the isolated documentation candidate.
@@ -88,7 +52,7 @@ fn update_documentation() {
 }
 
 /// Trace one cycle of the future configurable integration schedule.
-pub(super) fn run() {
+pub fn run() {
     warn!("run is not implemented yet");
     integrate();
 }

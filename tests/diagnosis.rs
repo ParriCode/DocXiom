@@ -321,19 +321,19 @@ fn command_result_retains_catalog_guidance_until_rendering() {
     use docxiom::{cli::CommandResult, error::CliError};
     use errxiom::ResultExt;
 
-    let result: CommandResult<()> = Err(CliError::CLI_005);
+    let result: CommandResult<()> = Err(CliError::CLI_006);
     let report = result
         .diagnose()
         .context("Could not add repository")
         .unwrap_err();
-    assert_eq!(report.code.to_string(), "CLI-005");
+    assert_eq!(report.code.to_string(), "CLI-006");
     assert_eq!(report.failure.as_deref(), Some("Could not add repository"));
-    assert_eq!(report.reason, CliError::Lock.reason());
-    assert_eq!(report.solution, CliError::Lock.solution());
+    assert_eq!(report.reason, CliError::Completion.reason());
+    assert_eq!(report.solution, CliError::Completion.solution());
     assert!(report.captured_source().is_some());
     let verbose = report.verbose(true).source_visible(false).to_string();
-    assert!(verbose.contains("RwLock poisoned"));
-    assert!(!verbose.contains("configuration lock poisoned"));
+    assert!(verbose.contains("completion generation"));
+    assert!(!verbose.contains("invalid completion encoding"));
 }
 
 #[test]
