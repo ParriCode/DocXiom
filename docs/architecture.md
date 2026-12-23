@@ -8,13 +8,17 @@ Git projects. Obsidian is the first target.
 ```text
 DocXiom/
 ├── .docxiom/                     Local settings created by the CLI
-│   └── config.toml               Registered Git repositories and their roles
+│   ├── config.toml               Registered Git repositories and their roles
+│   └── state.toml                Last processed commit per source and branch
 ├── docs/                         Design and development guides
 │   ├── architecture.md           Project layout and scan workflow
+│   ├── analysis.md               Analysis sequence, modules and ranking rules
 │   ├── error-handling.md         Recovery and diagnostic conventions
 │   ├── git-integration.md        Worktrees, branches and loop prevention
 │   └── documentation-guidelines.md  Rust documentation conventions
 ├── resources/AGENTS.md           Bundled documentation review instructions
+├── sandbox/                      Fictional project, vault and selection scenarios
+├── scripts/                      Codex adapter and sandbox generator
 ├── src/                          Rust library and CLI
 │   ├── main.rs                   Startup, parsing and exit codes
 │   ├── cli/                      Command-line interface
@@ -23,23 +27,42 @@ DocXiom/
 │   │   ├── commands.rs           Typed dispatch and completions
 │   │   └── console.rs            Terminal formatting and color selection
 │   ├── lib.rs                    Public library modules
-│   ├── analysis.rs               Ranked Git and Markdown evidence in TOON
+│   ├── analysis.rs               Main analysis sequence and public API
+│   ├── analysis/                 One module per analysis step
+│   │   ├── model.rs              Data passed between phases
+│   │   ├── load.rs               Vault, sources and saved progress
+│   │   ├── patch.rs              Git patch to numbered lines
+│   │   ├── references.rs         Search terms from changed lines
+│   │   ├── search.rs             Notes that mention the change
+│   │   ├── links.rs              Direct neighbors of matched notes
+│   │   └── synthesis.rs          Ranking, limits and TOON encoding
 │   ├── agent.rs                  External script execution on Unix
 │   ├── config.rs                 Repository registration and TOML persistence
-│   ├── error.rs                  Typed failures, causes and recovery categories
+│   ├── metrics.rs                Local review measurements and quality counts
+│   ├── state.rs                  Saved progress per source and branch
+│   ├── storage.rs                Safe replacement of TOML files
+│   ├── error/                    One file per error domain
+│   │   ├── mod.rs                Shared error type and I/O categories
+│   │   └── context.rs            Operations, scopes and secondary failures
 │   ├── git/                      Local Git operations
 │   │   ├── mod.rs                Public API and shared types
 │   │   ├── command.rs            Git process execution
 │   │   ├── inspect.rs            Worktree and branch inspection
 │   │   ├── diff.rs               Committed changes and revision checks
 │   │   └── write.rs              Branches, worktrees, commits and integration
-│   └── scan.rs                   Scan dispatch and integration previews
+│   └── workflow/                 Operations that combine modules
+│       ├── review.rs             Agent workspace, review and metrics
+│       └── preview.rs            Integration previews
 ├── tests/                        Integration tests
 │   ├── analysis.rs               Snapshot isolation, ranking and TOON output
 │   ├── agent.rs                  Script protocol and deadlines
 │   ├── config.rs                 Configuration loading, updates and rollback
+│   ├── state.rs                  Saved progress, base selection and rewritten history
 │   ├── git.rs                    Git queries against disposable repositories
 │   ├── diagnosis.rs              Error codes, guidance and privacy
+│   ├── selection.rs              Note selection quality against the sandbox
+│   ├── editing.rs                Edit quality with simulated agents
+│   ├── sandbox/mod.rs            Shared scenarios and repository generation
 │   ├── git_write.rs              Isolated Git writes and conflict handling
 │   └── cli.rs                    Command output, diagnostics and exit codes
 ├── .gitignore                    Files excluded from version control
@@ -62,15 +85,42 @@ stores local Git roots in `.docxiom/config.toml`. `add` registers a source,
 See the [CLI examples](../README.md#current-cli) and
 [failure handling before integration](git-integration.md#failure-handling-before-integration).
 
+## Module layers
+
+Each module uses only the layers below it.
+
+```mermaid
+flowchart TD
+    CLI[cli: arguments and display] --> W[workflow: combined operations]
+    W --> M[metrics]
+    M --> A[analysis: load, analyze, synthesize]
+    A --> C[config]
+    C --> S[state]
+    C --> G[agent: script execution]
+    S --> F[git, storage]
+    F --> E[error]
+    G --> E
+```
+
+- Arrows show the order. A module may also skip layers, for example `cli` calls
+  `analysis` directly for a plain scan.
+- Library modules return data. Only `cli` chooses formats, prints results and
+  checks whether the output is a terminal.
+- `workflow` joins modules that do not know each other. `integrate` belongs there
+  and can reuse `analysis::report` and `workflow::review`.
+- `AnalysisReport::root` identifies the source when recording progress. It is
+  never serialized, so the path stays out of TOON and prompts.
+
 ## Error boundaries
 
-The library returns [`docxiom::Result<T>`](../src/error.rs). Its error type,
+The library returns [`docxiom::Result<T>`](../src/error/mod.rs). Its error type,
 `DocXiomError`, uses `thiserror` to preserve the operation and cause.
 
 | Producer | Information available to callers |
 | --- | --- |
 | Filesystem | Original I/O error and OS category |
 | Configuration | TOML location, validation failure or serialization error |
+| State | TOML location, invalid entry or a commit outside the branch history |
 | Git | Operation, exit status, safe diagnostic or failed precondition |
 | Markdown | Note path and VaultDB frontmatter or UTF-8 error |
 | Analysis | Missing input, patch encoding or TOON serialization error |
@@ -102,28 +152,39 @@ See [error handling](error-handling.md) for examples.
 
 ## Scan evidence
 
-Open the [interactive analysis demo](analysis-demo.html) in a browser to inspect
-the in-memory records, term sets, link maps and evidence from a fixed example.
+A scan loads every input, analyzes it in memory and synthesizes a report.
+[Analysis](analysis.md) explains the sequence, each module and the ranking rules.
 
-The CLI reads existing configuration without creating it. Git supplies the
-vault HEAD's regular Markdown blobs. VaultDB parses their frontmatter and
-builds the wikilink graph. Each source uses a pinned base and tip. Zero-context
-patches provide added and removed lines. File indexes start at 1 in `files`.
-Removed line numbers refer to the base, added numbers to the tip.
+## Saved progress
 
-Rank notes by distinct case-insensitive matches in the filename stem, YAML
-and body. Each path substring scores 8, basename 5 and whole term 3. Count
-each key once. Each linked direct match adds 1, capped at 2. Expand one hop
-in either direction and skip ambiguous titles. Break ties by path.
+[state.rs](../src/state.rs) stores one `last_processed_commit` per canonical
+repository root and branch. Git derives the pending range from that commit,
+so the file never lists individual commits.
 
-The TOON report keeps the first 40 changed lines (160 characters each) and
-12 highest-ranked notes per source. Omission counts describe discarded rows.
-Each note shows up to six `term@line` references (0 means title) and two link
-origins. Scores prioritize review and do not measure correctness.
+```mermaid
+flowchart TD
+    S[scan] --> E{--since supplied?}
+    E -->|Yes| R[Use that revision]
+    E -->|No| P{Progress for this branch?}
+    P -->|No| F[Use the first parent]
+    P -->|Yes| A{Ancestor of HEAD?}
+    A -->|Yes| L[Use the last processed commit]
+    A -->|No| X[Stop with STATE-004]
+```
+
+- `DocxiomConfig::state_path` returns the `state` setting or `state.toml` beside
+  the configuration. `state path` validates and saves a custom location.
+- Loading is read-only. A missing or empty file means no progress. Malformed
+  entries stop the scan. An explicit `--since` skips the file entirely.
+- `State::advance` is the only writer. It accepts every source completed by one
+  integration, checks that each commit belongs to its branch and descends from
+  the saved one, then replaces the file once. Failures keep the previous progress.
+- `integrate` must call `advance` last, with the source tips pinned by its scan.
+  The current preview only logs that step.
 
 ## External agent
 
-`scan --agent` invokes [review](../src/analysis.rs) once if any source has
+`scan --agent` invokes [review](../src/workflow/review.rs) once if any source has
 changed files. The temporary workspace holds only ranked Markdown copies
 from the analyzed commit and an `index.toon` mapping generated filenames
 to original paths. Renaming prevents a selected `AGENTS.md` from becoming
@@ -144,6 +205,13 @@ Only use trusted settings. The caller must enforce isolation and review edits.
 - Adapters forward stdin unchanged to the provider. `DOCXIOM_WORKSPACE` identifies
   the working directory. Scripts previously using `DOCXIOM_INSTRUCTIONS` must
   remove that lookup and any prompt assembly.
+- The Bash Codex adapter uses `--json` and `jq` to return a JSON envelope.
+  Rust reads `{"docxiom_agent":1,"review":"...","usage":{"input_tokens":1200,"output_tokens":80,"cached_input_tokens":400}}`.
+  Counts are nonnegative integers. Cached input is optional and cannot exceed
+  total input. Usage is summed across completed turns. No raw event log is
+  displayed. A table precedes the review in terminal and redirected output.
+  Plain-text adapters still work. Missing or invalid usage emits a warning
+  without discarding the review. Unavailable cache counts are shown as unavailable.
 - Exit 0 with UTF-8 stdout up to 4 MiB. The caller receives the text and duration.
   On failure, return a nonzero exit code. `AgentFailure` keeps up to 8 KiB of
   stderr for inspection and omits the contents from diagnostics.
@@ -152,8 +220,8 @@ Only use trusted settings. The caller must enforce isolation and review edits.
 
 ## Planned scan
 
-[scan.rs](../src/scan.rs) runs analysis for standalone scans. Integration
-previews trace one illustrative update without executing Git writes or scans.
+[commands.rs](../src/cli/commands.rs) runs analysis for standalone scans.
+[Integration previews](../src/workflow/preview.rs) trace one illustrative update without executing Git writes or scans.
 See the [integration flow](git-integration.md#planned-integration-flow) for the full sequence.
 `run` traces one call to `integrate` and exits without scheduling.
 
@@ -172,6 +240,7 @@ flowchart TD
     V -->|Issues remain| Stop[Stop for review]
     V -->|Resolved| R[Recheck revisions]
     R -->|Unchanged| M[Merge into integrate]
+    M --> P[Save progress]
     R -->|Changed| Stop
 ```
 
@@ -188,3 +257,14 @@ Deterministic checks skip irrelevant changes and flag uncertain cases for
 review. The agent receives user-approved instructions separately from scan
 evidence such as relevant diffs and related notes. Repository content cannot
 grant permissions. The user's uncommitted edits stay in their own worktree.
+
+## Review measurements
+
+`workflow::review` collects context sizes, pinned revisions and execution times.
+`agent::execute` measures exact prompt bytes and accepts optional usage and activity
+metadata from adapters. The Bash adapter counts completed tool events and turns;
+unknown model identity and internal model request counts remain absent.
+`metrics::ReviewMetrics` publishes owner-only JSON records under `.docxiom/metrics`.
+A storage failure warns without changing the review outcome. Plain scan remains
+read-only. `scan --agent` writes local metrics as well as temporary review files.
+See [measurement definitions and evaluation procedures](metrics.md).

@@ -34,7 +34,8 @@ flowchart TD
     H -->|No| I[Stop and warn]
     H -->|Yes| J[scan]
     J --> K{Discrepancies?}
-    K -->|No| L[Complete]
+    K -->|No| V
+    L[Complete]
     K -->|Yes| M[Agent updates documentation]
     M --> N[commit_changes]
     N --> O[scan candidate]
@@ -45,7 +46,8 @@ flowchart TD
     S -->|No| Q
     S -->|Yes| T[merge_into_integrate]
     T --> U{Successful?}
-    U -->|Yes| L
+    U -->|Yes| V[Advance saved progress]
+    V --> L
     U -->|No| Q
 ```
 
@@ -116,7 +118,7 @@ stateDiagram-v2
     Rescanning --> NeedsReview: Discrepancies remain
     Rescanning --> Integrating: Resolved and revisions unchanged
     Rescanning --> NeedsReview: Revisions changed
-    Integrating --> Completed: integrate advanced
+    Integrating --> Completed: integrate and progress advanced
     NeedsReview --> [*]
     Completed --> [*]
 ```
@@ -151,5 +153,6 @@ code 1, check for incoming edits, including conflict resolutions. Differences
 may come entirely from `integrate`. Other exit codes indicate errors.
 
 Code repositories have independent histories. Track the last processed commit
-per source branch. Only a successful `integrate` cycle can advance it.
+per source branch in the [state file](architecture.md#saved-progress). Only a
+successful `integrate` cycle can advance it, including one without discrepancies.
 Standalone `scan` never writes progress. Ignore uncommitted code changes.

@@ -101,7 +101,7 @@ flowchart TD
 
 ## Error boundaries
 
-1. In [error.rs](../src/error.rs), derive `thiserror::Error` and
+1. In the domain's file under [src/error/](../src/error/mod.rs), derive `thiserror::Error` and
    `errxiom::Diagnose` on domain enums. Give each new failure a stable
    `#[category]` and `#[code]`. Never reuse a published code. Keep the
    technical description in `#[error]` and the original cause in `#[source]`.
@@ -115,8 +115,8 @@ flowchart TD
 5. [Commands](../src/cli/commands.rs) return `errxiom::Result<T>`. Apply
    `.diagnose()?` to a typed library result and `.context(action)` to the
    resulting diagnosis. Use `.context_as(CliError::CLI_006, action)` for a
-   known completion encoding error, or `.diagnose_as(CliError::CLI_005)`
-   for a poisoned lock when the caller provides the action.
+   known completion encoding error, or `.diagnose_as(...)` when the caller
+   provides the action.
 6. Select guidance dynamically with `.context_by(CliError::output, action)`
    for stdout failures or `.diagnose_by(invalid_arguments)` for Clap.
    [main](../src/main.rs) emits one report and chooses the exit code.
@@ -141,8 +141,9 @@ adds recovery advice. Use `cleanup()` to inspect the secondary error.
 
 | Category | Examples |
 | --- | --- |
-| IO | `IO-001` directory lookup, `IO-002` Git launch, `IO-003` settings read |
+| IO | `IO-001` directory lookup, `IO-002` Git launch, `IO-003` settings read, `IO-011` state read |
 | CFG | `CFG-001` invalid TOML, `CFG-005` duplicate repository |
+| STATE | `STATE-001` invalid TOML, `STATE-004` saved commit outside the branch history |
 | GIT | `GIT-001` Git ran and reported failure. Match `GitDetail` for recovery. |
 | DOC | `DOC-001` invalid YAML frontmatter |
 | SCAN | `SCAN-002` missing knowledge base |
@@ -242,7 +243,8 @@ fn run(path: &std::path::Path, verbose: bool) {
 
 [Command dispatch](../src/cli/commands.rs) sets each action at the call site.
 [Clap diagnostics](../src/cli/args.rs) handle failures before dispatch.
-The former generic fallback code `CLI-003` is retired and remains reserved.
+The former codes `CLI-003` (generic fallback) and `CLI-005` (settings lock)
+are retired and remain reserved.
 
 Send results through `write_result` after serialization. A failed write may
 leave partial stdout. Send diagnostics to stderr with `tracing`. Use `error!`

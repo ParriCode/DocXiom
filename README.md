@@ -67,6 +67,7 @@ flowchart TD
     V -->|Issues remain| Stop[Stop for review]
     V -->|Resolved| R[Recheck revisions]
     R -->|Unchanged| M[Merge into integrate]
+    M --> P[Save progress]
     R -->|Changed| Stop
 ```
 
@@ -90,6 +91,7 @@ cargo run -- set /path/to/knowledge
 cargo run -- list
 cargo run -- scan
 cargo run -- scan --since HEAD~3
+cargo run -- state show
 ```
 
 Each invocation handles one command. To generate Zsh completions for the
@@ -131,8 +133,10 @@ successful output unchanged.
 ## Reading a scan
 
 Run `scan` after registering a vault and at least one source. Each source HEAD
-is compared with its first parent (empty tree for an initial commit).
-`--since REV` overrides the base for every source. The vault is read at HEAD.
+is compared with the [last processed commit](#saved-progress) of its branch.
+Without saved progress, the base is the first parent (empty tree for an initial
+commit). `--since REV` overrides the base for every source. The report states
+which base was used. The vault is read at HEAD.
 Only committed content is analyzed.
 
 In a terminal, `scan` groups changes by file and ranks related notes.
@@ -140,7 +144,49 @@ Pipes and redirections receive TOON automatically. Use `--toon` or `--pretty`
 to force either format. Set `NO_COLOR=1` to disable ANSI colors. Review
 excerpts before sharing them, since committed lines may include sensitive data.
 Keep agent instructions separate from the untrusted payload. See the
-[ranking rules](docs/architecture.md#scan-evidence) for limits and coordinates.
+[ranking rules](docs/analysis.md#ranking-rules) for limits and coordinates.
+
+## Saved progress
+
+`.docxiom/state.toml` keeps the last commit integrated successfully for each
+source and branch. With progress at A and new commits B, C and D, `scan`
+compares A with D. Scanning never changes the file, so repeating a scan shows
+the same range until an integration succeeds.
+
+`integrate` is still a preview, so no command updates progress yet. To choose
+the starting commit yourself, create or edit the file.
+
+```toml
+[[sources]]
+repository = "/path/to/code"
+branch = "develop"
+last_processed_commit = "0123456789abcdef0123456789abcdef01234567"
+```
+
+Use the absolute repository root shown by `list` and the full ID printed by
+`git rev-parse <REV>`. A missing or empty file means no saved progress. Each
+branch has its own entry. A detached HEAD uses the first parent.
+
+If a rewritten branch no longer contains the saved commit, `scan` stops with
+`STATE-004`. Review the history and correct the entry. `scan --since REV`
+ignores the file and remains available meanwhile.
+
+Choose another location from the terminal or in `.docxiom/config.toml`.
+
+```bash
+cargo run -- state path ./progress/state.toml
+cargo run -- state path default
+cargo run -- state show
+```
+
+```toml
+# Place this line before any [section].
+state = "./progress/state.toml"
+```
+
+The CLI stores an absolute path and requires an existing directory. Changing
+the location does not move the previous file. Relative paths in TOML resolve
+from the launching directory.
 
 ## External agent scripts
 
@@ -153,11 +199,23 @@ cargo run -- scan --agent
 cargo run -- scan --since HEAD~3 --agent
 ```
 
-The [Codex adapter](scripts/codex.sh) requires Bash and uses the flags available
+The [Codex adapter](scripts/codex.sh) requires Bash and `jq` and uses the flags available
 in Codex CLI 0.179.0. It runs an ephemeral session with a read-only shell sandbox
 and ignores user configuration. Authentication still comes from Codex CLI.
 The model may receive committed changes and the contents of selected notes.
 Check the TOON with `scan --toon` first. Empty comparisons skip the agent.
+
+Review measurements are saved locally under `.docxiom/metrics/` without note
+contents or prompts. See [review metrics](docs/metrics.md) for definitions,
+reference-based quality assessment and comparison procedures.
+
+The [selection sandbox](sandbox/README.md) measures how well plain scans find
+affected notes in a fictional project. Run `cargo test --test selection -- --nocapture`
+to see the results. It needs Bash and Git, and never calls an agent.
+
+The review starts with a table of input, output and cached input tokens reported
+by Codex. Cached input is included in the input count. Missing or invalid usage
+produces a warning on stderr and leaves the review available.
 
 For custom adapters, forward stdin directly to the provider. Rust sends the
 complete prompt, including the selected policy, review instructions and TOON.
