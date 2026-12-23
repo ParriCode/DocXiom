@@ -1,0 +1,13 @@
+diff --git a/config/app.toml b/config/app.toml
+index 8d68d79..36bb990 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -10,7 +10,7 @@ slot_minutes = 30
+ cancellation_notice_hours = 24
+ 
+ [auth]
+-token_ttl_hours = 8
++token_ttl_hours = 1
+ 
+ [notifications]
+ reminder_minutes = 60

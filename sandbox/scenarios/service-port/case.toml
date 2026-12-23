@@ -1,0 +1,11 @@
+summary = "The HTTP port moves from 8080 to 9090."
+
+[relevant]
+"Configuración.md" = { before = "| `port` | 8080 |", after = "| `port` | 9090 |" }
+"Despliegue.md" = { before = "8080", after = "9090" }
+"Monitorización.md" = { before = "8080", after = "9090" }
+
+[baseline]
+missed = []
+false_positives = 4
+first_relevant = 1

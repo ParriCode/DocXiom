@@ -1,0 +1,17 @@
+diff --git a/src/routes.rs b/src/routes.rs
+index bc7795f..b06c07a 100644
+--- a/src/routes.rs
++++ b/src/routes.rs
+@@ -5,9 +5,9 @@ pub fn serve(config: &Config) {
+     let app = Router::new()
+         .post("/login", auth::login)
+         .get("/rooms", bookings::list_rooms)
+-        .get("/bookings", bookings::list)
+-        .post("/bookings", bookings::create)
+-        .delete("/bookings/{id}", bookings::cancel)
++        .get("/reservations", bookings::list)
++        .post("/reservations", bookings::create)
++        .delete("/reservations/{id}", bookings::cancel)
+         .get("/health", || "ok");
+     app.listen(config.server.port);
+ }

@@ -1,0 +1,11 @@
+summary = "The public /bookings routes become /reservations."
+
+[relevant]
+"API de reservas.md" = { before = "/bookings", after = "/reservations" }
+"Integración con el calendario.md" = { before = "/bookings", after = "/reservations" }
+"Monitorización.md" = { before = "/bookings", after = "/reservations" }
+
+[baseline]
+missed = []
+false_positives = 9
+first_relevant = 2

@@ -1,0 +1,10 @@
+summary = "src/auth.rs becomes src/session.rs without behavior changes."
+
+[relevant]
+"Arquitectura.md" = { before = "src/auth.rs", after = "src/session.rs" }
+"Autenticación.md" = { before = "src/auth.rs", after = "src/session.rs" }
+
+[baseline]
+missed = []
+false_positives = 10
+first_relevant = 1

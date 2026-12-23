@@ -1,0 +1,20 @@
+diff --git a/src/bookings.rs b/src/bookings.rs
+index 60dcfed..13e6b9e 100644
+--- a/src/bookings.rs
++++ b/src/bookings.rs
+@@ -3,12 +3,9 @@ pub fn create(config: &Config, user: UserId, request: NewBooking) -> Result<Book
+     if request.days_ahead() > config.bookings.max_booking_days {
+         return Err(Error::TooFarAhead);
+     }
+-    let mut overlaps = false;
+-    for other in Booking::for_room(request.room)? {
+-        if other.start < request.end && request.start < other.end {
+-            overlaps = true;
+-        }
+-    }
++    let overlaps = Booking::for_room(request.room)?
++        .iter()
++        .any(|other| other.start < request.end && request.start < other.end);
+     if overlaps {
+         return Err(Error::RoomTaken);
+     }

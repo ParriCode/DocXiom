@@ -1,0 +1,13 @@
+diff --git a/config/app.toml b/config/app.toml
+index 8d68d79..f58f477 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -2,7 +2,7 @@
+ host = "0.0.0.0"
+ port = 8080
+ # Seconds before an unfinished request is aborted.
+-request_timeout = 30
++request_timeout = 60
+ 
+ [bookings]
+ max_booking_days = 90

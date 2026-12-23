@@ -1,0 +1,17 @@
+[server]
+host = "0.0.0.0"
+port = 8080
+# Seconds before an unfinished request is aborted.
+request_timeout = 30
+
+[bookings]
+max_booking_days = 90
+slot_minutes = 30
+cancellation_notice_hours = 24
+
+[auth]
+token_ttl_hours = 8
+
+[notifications]
+reminder_minutes = 60
+sender = "rooms@example.invalid"

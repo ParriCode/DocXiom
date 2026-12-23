@@ -1,0 +1,7 @@
+summary = "The overlap check is rewritten with the same behavior."
+
+[relevant]
+
+[baseline]
+missed = []
+false_positives = 9

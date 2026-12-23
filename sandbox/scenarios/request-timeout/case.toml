@@ -1,0 +1,10 @@
+summary = "The request deadline grows from 30 to 60 seconds."
+
+[relevant]
+"Configuración.md" = { before = "| `request_timeout` | 30 |", after = "| `request_timeout` | 60 |" }
+"Incidencias.md" = { before = "30 segundos", after = "60 segundos" }
+
+[baseline]
+missed = []
+false_positives = 5
+first_relevant = 1

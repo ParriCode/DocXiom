@@ -1,0 +1,11 @@
+summary = "Sessions expire after 1 hour instead of 8."
+
+[relevant]
+"Autenticación.md" = { before = "8 horas", after = "1 hora" }
+"Configuración.md" = { before = "| `token_ttl_hours` | 8 |", after = "| `token_ttl_hours` | 1 |" }
+"Preguntas frecuentes.md" = { before = "8 horas", after = "1 hora" }
+
+[baseline]
+missed = []
+false_positives = 3
+first_relevant = 1

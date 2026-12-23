@@ -1,0 +1,8 @@
+diff --git a/.gitignore b/.gitignore
+index ac00d6f..987e559 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,2 +1,3 @@
+ *.log
+ .env
++target/
