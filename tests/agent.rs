@@ -1,7 +1,7 @@
 //! Exercise the real process protocol with local scripts in disposable directories.
 #![cfg(unix)]
 use docxiom::{
-    agent::{self, AgentConfig},
+    agent::{self, AgentConfig, Task},
     config::{AgentOption, DocxiomConfig},
 };
 use std::{
@@ -67,17 +67,19 @@ fn cli_switches_policies_without_running_the_script_or_overwriting_user_files() 
     let path = f.0.join(".docxiom/config.toml");
     let load = || DocxiomConfig::read_existing(&path).unwrap().agent.unwrap();
     assert!(cli(&["agent", "timeout", "15"]).status.success());
-    assert!(agent::execute(&load(), &f.0, "").is_err());
+    assert!(agent::execute(&load(), Task::Review, &f.0, "").is_err());
     assert!(
         cli(&["agent", "script", "agent script.sh"])
             .status
             .success()
     );
-    let default = agent::execute(&load(), &f.0, "").unwrap().output;
+    let default = agent::execute(&load(), Task::Review, &f.0, "")
+        .unwrap()
+        .output;
     assert!(default.starts_with(include_str!("../resources/AGENTS.md")));
     assert!(cli(&["agent", "instructions", "rules.md"]).status.success());
     assert!(
-        agent::execute(&load(), &f.0, "")
+        agent::execute(&load(), Task::Review, &f.0, "")
             .unwrap()
             .output
             .starts_with("trusted rules\n")
@@ -154,7 +156,7 @@ head -c 131072 /dev/zero
 cat"#,
     );
     let text = "notes: $(exit 9) ñ\n".repeat(16000);
-    let result = agent::execute(&cfg, &f.0.join("workspace"), &text).unwrap();
+    let result = agent::execute(&cfg, Task::Review, &f.0.join("workspace"), &text).unwrap();
     let prompt = result.output.strip_prefix(&"\0".repeat(131072)).unwrap();
     assert!(prompt.starts_with("trusted rules\n"));
     let (instructions, evidence) = prompt
@@ -170,13 +172,13 @@ fn validates_instructions_before_launch() {
     let cfg = f.script("touch started");
     for content in [b"  \n".as_slice(), b"private_marker\xff"] {
         fs::write(&cfg.instructions, content).unwrap();
-        let err = agent::execute(&cfg, &f.0, "").unwrap_err();
+        let err = agent::execute(&cfg, Task::Review, &f.0, "").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!err.to_string().contains("private_marker"));
         assert!(!f.0.join("started").exists());
     }
     fs::remove_file(&cfg.instructions).unwrap();
-    let err = agent::execute(&cfg, &f.0, "").unwrap_err();
+    let err = agent::execute(&cfg, Task::Review, &f.0, "").unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
     assert!(!f.0.join("started").exists());
 }
@@ -184,7 +186,13 @@ fn validates_instructions_before_launch() {
 #[test]
 fn rejects_failed_and_malformed_output() {
     let f = Fixture::new();
-    let err = agent::execute(&f.script("echo private_marker >&2; exit 7"), &f.0, "").unwrap_err();
+    let err = agent::execute(
+        &f.script("echo private_marker >&2; exit 7"),
+        Task::Review,
+        &f.0,
+        "",
+    )
+    .unwrap_err();
     assert!(err.to_string().contains('7') && !err.to_string().contains("private_marker"));
     let docxiom::DocXiomError::Agent(docxiom::error::AgentError::Failed { source: failed, .. }) =
         err.primary()
@@ -195,7 +203,7 @@ fn rejects_failed_and_malformed_output() {
     assert_eq!(failed.stderr, b"private_marker\n");
     assert!(!format!("{err:?}").contains("private_marker"));
     for body in ["printf '\\377'", "head -c 4194305 /dev/zero"] {
-        let err = agent::execute(&f.script(body), &f.0, "").unwrap_err();
+        let err = agent::execute(&f.script(body), Task::Review, &f.0, "").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
@@ -206,7 +214,7 @@ fn deadline_covers_blocked_input_and_child_processes() {
     let mut cfg = f.script("sleep 10 & wait");
     cfg.timeout = 1;
     let start = Instant::now();
-    let err = agent::execute(&cfg, &f.0, &"x".repeat(1024 * 1024)).unwrap_err();
+    let err = agent::execute(&cfg, Task::Review, &f.0, &"x".repeat(1024 * 1024)).unwrap_err();
     assert!(matches!(
         err.primary(),
         docxiom::DocXiomError::Agent(docxiom::error::AgentError::Timeout(1))
@@ -233,7 +241,13 @@ fn adapter_usage_is_validated_without_changing_review_text() {
             "cat >/dev/null\nprintf '%s' '{{\"docxiom_agent\":1,\"review\":\"Review completed\",\"usage\":{usage}}}'"
         );
         let config = fixture.script(&body);
-        let response = agent::execute(&config, &fixture.0.join("workspace"), "evidence").unwrap();
+        let response = agent::execute(
+            &config,
+            Task::Review,
+            &fixture.0.join("workspace"),
+            "evidence",
+        )
+        .unwrap();
         assert_eq!(response.output, "Review completed");
         assert_eq!(response.usage.is_some(), valid);
     }

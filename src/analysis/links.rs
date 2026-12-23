@@ -5,6 +5,8 @@ use super::{
     references::is_number,
 };
 
+use vaultdb_core::links::extract_links;
+
 /// Expand only the original matches by one hop, skipping ambiguous titles.
 /// A shared number alone is too weak to recommend the neighbors of a note.
 pub(super) fn analyze_links(knowledge: &KnowledgeBase, found: &mut Findings) {
@@ -42,4 +44,16 @@ pub(super) fn analyze_links(knowledge: &KnowledgeBase, found: &mut Findings) {
             }
         }
     }
+}
+
+/// Return whether `text` links to a missing note that `original` did not mention.
+///
+/// Existing broken links are the user's to fix. Aliases and attachments are not
+/// notes, so new links to them also count as missing.
+pub(crate) fn adds_broken_link(knowledge: &KnowledgeBase, original: &str, text: &str) -> bool {
+    let known = extract_links(original);
+    extract_links(text).iter().any(|target| {
+        let name = target.rsplit('/').next().unwrap_or(target);
+        !known.contains(target) && knowledge.graph.record_by_name(name).is_none()
+    })
 }

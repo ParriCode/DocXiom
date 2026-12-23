@@ -21,7 +21,10 @@ mod references;
 mod search;
 mod synthesis;
 
+pub(crate) use links::adds_broken_link;
+pub(crate) use load::frontmatter_fields;
 pub use load::load_knowledge_base;
+pub(crate) use model::Detail;
 pub use model::{AnalysisReport, BaseOrigin, Change, DocumentMatch, KnowledgeBase, ScanReport};
 pub use references::{Reference, extract_references};
 pub(crate) use synthesis::{encode, selected_notes};
@@ -48,13 +51,14 @@ pub fn scan(config: &DocxiomConfig, since: Option<&str>) -> Result<String> {
 /// # Errors
 /// Returns configuration or snapshot errors as described in [`scan`].
 pub fn report(config: &DocxiomConfig, since: Option<&str>) -> Result<ScanReport> {
-    run(config, since).map(|(_, report)| report)
+    run(config, since, Detail::Summary).map(|(_, report)| report)
 }
 
 /// Run the three phases. The vault is returned because a review copies its notes.
 pub(crate) fn run(
     config: &DocxiomConfig,
     since: Option<&str>,
+    detail: Detail,
 ) -> Result<(KnowledgeBase, ScanReport)> {
     // 1. Load: a failure here stops the scan before any analysis.
     let Inputs { knowledge, sources } = load::inputs(config, since)?;
@@ -66,7 +70,7 @@ pub(crate) fn run(
         .collect();
 
     // 3. Synthesize: keep the strongest evidence and count the rest.
-    let report = synthesis::scan_report(&knowledge, sources, findings);
+    let report = synthesis::scan_report(&knowledge, sources, findings, detail);
     Ok((knowledge, report))
 }
 
@@ -100,5 +104,5 @@ pub fn build_report(
 ) -> Result<AnalysisReport> {
     let source = load::source_changes(repo, since, state)?;
     let found = analyze(knowledge, &source);
-    Ok(synthesis::source_report(source, found))
+    Ok(synthesis::source_report(source, found, Detail::Summary))
 }

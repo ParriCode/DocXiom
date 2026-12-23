@@ -148,6 +148,7 @@ adds recovery advice. Use `cleanup()` to inspect the secondary error.
 | DOC | `DOC-001` invalid YAML frontmatter |
 | SCAN | `SCAN-002` missing knowledge base |
 | AGENT | `AGENT-002` timeout |
+| EDIT | `EDIT-002` missing decision, `EDIT-006` broken link. Any failure discards the proposal |
 | CLI | `CLI-001` invalid arguments, `CLI-002` output failure |
 
 ### Example

@@ -77,7 +77,7 @@ It contains no logic.
 - **Analyze** uses the complete changes in memory. It cannot fail and does not
   shorten anything.
 - **Synthesize** receives finished evidence. It applies the display limits and
-  counts what it leaves out. Only TOON encoding can fail.
+  counts what it leaves out. Edits request `Detail::Complete`, which keeps every line. Only TOON encoding can fail.
 
 To add a step, create a module, call it from `analyze` in `analysis.rs` and
 update the diagram and table above. Run the [selection tests](../tests/selection.rs)

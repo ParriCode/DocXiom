@@ -51,7 +51,9 @@ DocXiom/
 │   │   ├── diff.rs               Committed changes and revision checks
 │   │   └── write.rs              Branches, worktrees, commits and integration
 │   └── workflow/                 Operations that combine modules
-│       ├── review.rs             Agent workspace, review and metrics
+│       ├── session.rs            Agent workspace, execution and metrics
+│       ├── review.rs             Read-only review
+│       ├── edit.rs               Edits on copies and their checks
 │       └── preview.rs            Integration previews
 ├── tests/                        Integration tests
 │   ├── analysis.rs               Snapshot isolation, ranking and TOON output
@@ -203,7 +205,8 @@ Only use trusted settings. The caller must enforce isolation and review edits.
   adds review and workspace instructions, then appends the original TOON after
   an explicit untrusted evidence marker. The marker is guidance for the model.
 - Adapters forward stdin unchanged to the provider. `DOCXIOM_WORKSPACE` identifies
-  the working directory. Scripts previously using `DOCXIOM_INSTRUCTIONS` must
+  the working directory. `DOCXIOM_TASK` is `review` or `edit`. Only `edit` may
+  write, and only in that directory. Scripts previously using `DOCXIOM_INSTRUCTIONS` must
   remove that lookup and any prompt assembly.
 - The Bash Codex adapter uses `--json` and `jq` to return a JSON envelope.
   Rust reads `{"docxiom_agent":1,"review":"...","usage":{"input_tokens":1200,"output_tokens":80,"cached_input_tokens":400}}`.
@@ -217,6 +220,43 @@ Only use trusted settings. The caller must enforce isolation and review edits.
   stderr for inspection and omits the contents from diagnostics.
 - Keep subprocesses in the same process group so the timeout can stop them.
   Inspect any partial changes before retrying.
+
+## Documentation edits
+
+[workflow::propose_edits](../src/workflow/edit.rs) lets the agent update copies of
+the candidate notes. No CLI command calls it yet, and it never writes to the
+knowledge repository. `integrate` will commit the accepted text.
+
+```mermaid
+flowchart TD
+    A[Analyze with complete changes] --> B{Candidate notes?}
+    B -->|No| N[Nothing to edit]
+    B -->|Yes| C[Copy notes to a temporary workspace]
+    C --> D[Agent edits copies and writes decisions.json]
+    D --> E{All checks pass?}
+    E -->|No| R[Discard everything and explain why]
+    E -->|Yes| P[Return new text, reasons and metrics]
+```
+
+The agent uses the [edit policy](../resources/EDIT.md) or the custom instructions.
+It gives a reason for every copy in `decisions.json`.
+
+```json
+{"note-1.md": {"changed": true, "reason": "The port is now 9090"}}
+```
+
+| Check | Code |
+| --- | --- |
+| The complete evidence fits in 256 KiB, or the agent never starts | `EDIT-001` |
+| Every copy has a decision with a reason | `EDIT-002` |
+| No file was created, deleted or replaced by a symlink | `EDIT-003` |
+| Each decision matches the file contents | `EDIT-004` |
+| YAML frontmatter remains present and valid | `EDIT-005` |
+| New links point to existing notes | `EDIT-006` |
+| Notes remain UTF-8 | `EDIT-007` |
+
+These checks find structural damage, not false statements. A person reviews the
+diff before merging. Rejected attempts still record their token usage.
 
 ## Planned scan
 

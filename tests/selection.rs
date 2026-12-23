@@ -7,14 +7,18 @@
 
 mod sandbox;
 
-use docxiom::{cli::console, metrics::Evaluation};
-use sandbox::{Baseline, Case, Edit, ROOT, generate, read_notes, scan, scenarios, script};
+use docxiom::{analysis, cli::console, metrics::Evaluation};
+use sandbox::{Baseline, Case, Edit, ROOT, config, generate, read_notes, scenarios, script};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
+
+fn scan(root: &Path) -> analysis::ScanReport {
+    analysis::report(&config(root), None).unwrap()
+}
 
 fn evaluate(relevant: &BTreeMap<String, Edit>, selected: &[String]) -> (Baseline, Evaluation) {
     let result = Baseline {

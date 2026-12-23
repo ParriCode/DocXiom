@@ -1,7 +1,7 @@
 //! Score, order and shorten findings to build the public report.
 
 use super::model::{
-    AnalysisReport, Change, DocumentMatch, Evidence, Findings, KnowledgeBase, ScanReport,
+    AnalysisReport, Change, Detail, DocumentMatch, Evidence, Findings, KnowledgeBase, ScanReport,
     SourceChanges,
 };
 use crate::{Result, error::AnalysisError};
@@ -53,7 +53,11 @@ fn trim_changes(changes: &mut Vec<Change>) -> usize {
 }
 
 /// Rank the findings of one source and count what the report leaves out.
-pub(super) fn source_report(source: SourceChanges, found: Findings) -> AnalysisReport {
+pub(super) fn source_report(
+    source: SourceChanges,
+    found: Findings,
+    detail: Detail,
+) -> AnalysisReport {
     let mut documents: Vec<_> = found
         .into_iter()
         .map(|(path, evidence)| to_match(path, evidence))
@@ -63,7 +67,10 @@ pub(super) fn source_report(source: SourceChanges, found: Findings) -> AnalysisR
     let omitted_documents = documents.len().saturating_sub(MAX_DOCUMENTS);
     documents.truncate(MAX_DOCUMENTS);
     let mut changes = source.changes;
-    let omitted_lines = trim_changes(&mut changes);
+    let omitted_lines = match detail {
+        Detail::Summary => trim_changes(&mut changes),
+        Detail::Complete => 0,
+    };
     AnalysisReport {
         repository: source.repository,
         root: source.root,
@@ -84,13 +91,14 @@ pub(super) fn scan_report(
     knowledge: &KnowledgeBase,
     sources: Vec<SourceChanges>,
     findings: Vec<Findings>,
+    detail: Detail,
 ) -> ScanReport {
     ScanReport {
         knowledge_commit: knowledge.tip.clone(),
         sources: sources
             .into_iter()
             .zip(findings)
-            .map(|(source, found)| source_report(source, found))
+            .map(|(source, found)| source_report(source, found, detail))
             .collect(),
     }
 }

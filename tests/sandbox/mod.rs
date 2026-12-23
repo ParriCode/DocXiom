@@ -1,7 +1,7 @@
 //! Shared access to the fictional repositories in `sandbox/`.
 //! Every call generates new Git repositories in a directory chosen by the test.
 
-use docxiom::{analysis, config::DocxiomConfig};
+use docxiom::config::DocxiomConfig;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -77,14 +77,14 @@ pub fn generate(scenario: &str, destination: &Path) {
     );
 }
 
-pub fn scan(root: &Path) -> analysis::ScanReport {
+pub fn config(root: &Path) -> DocxiomConfig {
     let mut config = DocxiomConfig::read_existing(&root.join(".docxiom/config.toml")).unwrap();
     // Generated paths are relative to the sandbox, not to the test process.
     for repository in &mut config.git_repositories {
         repository.path = root.join(&repository.path);
     }
     config.git_knowledge_database = config.git_knowledge_database.map(|path| root.join(path));
-    analysis::report(&config, None).unwrap()
+    config
 }
 
 /// Read every note of a vault directory by relative path.

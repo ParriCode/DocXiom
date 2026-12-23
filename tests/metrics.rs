@@ -26,7 +26,8 @@ fn records_are_private_and_failed_writes_do_not_leave_partial_json() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let root = tempfile::tempdir().unwrap();
     let record = ReviewMetrics {
-        schema_version: 1,
+        schema_version: 2,
+        task: docxiom::agent::Task::Review,
         docxiom_version: "test",
         recorded_unix_ms: None,
         knowledge_commit: "abc".into(),

@@ -12,7 +12,7 @@ use crate::{
     state::State,
 };
 use std::{collections::BTreeMap, path::Path};
-use vaultdb_core::{LinkGraph, Record, frontmatter};
+use vaultdb_core::{LinkGraph, Record, Value, frontmatter};
 
 /// Check the configuration, then load the vault and all sources in order.
 /// Any failure stops the scan before analysis.
@@ -42,6 +42,14 @@ fn head(root: &Path) -> Result<String> {
     git::head_commit(root)?.ok_or(AnalysisError::NoCommits.into())
 }
 
+/// Parse the YAML header of a note. A note without one has no fields.
+pub(crate) fn frontmatter_fields(text: &str) -> vaultdb_core::Result<BTreeMap<String, Value>> {
+    match frontmatter::extract_frontmatter(text) {
+        Some((yaml, _)) => frontmatter::parse_frontmatter(yaml),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
 /// Parse committed Markdown and build one VaultDB graph for this scan.
 ///
 /// # Errors
@@ -51,16 +59,11 @@ pub fn load_knowledge_base(root: &Path) -> Result<KnowledgeBase> {
     let tip = head(root)?;
     let mut records = Vec::new();
     for (path, text) in git::markdown_blobs(root, &tip)? {
-        let fields = match frontmatter::extract_frontmatter(&text) {
-            Some((yaml, _)) => frontmatter::parse_frontmatter(yaml).map_err(|source| {
-                DocumentError::Frontmatter {
-                    note: crate::error::note_label(&path),
-                    path: path.clone(),
-                    source: Box::new(source),
-                }
-            })?,
-            None => BTreeMap::new(),
-        };
+        let fields = frontmatter_fields(&text).map_err(|source| DocumentError::Frontmatter {
+            note: crate::error::note_label(&path),
+            path: path.clone(),
+            source: Box::new(source),
+        })?;
         records.push(Record {
             path,
             fields,

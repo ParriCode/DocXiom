@@ -12,6 +12,7 @@ mod analysis;
 mod cli;
 mod config;
 mod context;
+mod edit;
 mod git;
 mod state;
 
@@ -20,6 +21,7 @@ pub use analysis::{AnalysisError, DocumentError};
 pub use cli::CliError;
 pub use config::ConfigError;
 pub use context::{ErrorContext, Operation, with_context, with_secondary};
+pub use edit::EditError;
 pub use git::{GitDetail, GitError};
 pub use state::StateError;
 
@@ -60,6 +62,8 @@ pub enum DocXiomError {
     Git(#[from] GitError),
     /// An agent setting, process or response failed validation.
     Agent(#[from] AgentError),
+    /// The agent's edits failed a check and were discarded.
+    Edit(#[from] EditError),
     /// A committed Markdown path, body or header could not be decoded.
     Document(#[from] DocumentError),
     /// The scan could not collect evidence or encode the report.

@@ -33,9 +33,9 @@ cargo test --test editing
 ```
 
 Each test generates new repositories and lets a simulated agent edit temporary
-copies of the selected notes. The vault itself never changes. The tests check a
-correct agent, one that does nothing, one that touches everything and one that
-deletes notes. No model or token is used, and the reported usage is invented.
+copies of the selected notes through `workflow::propose_edits`. The vault itself
+never changes. The tests check a correct agent, one that does nothing, one that
+touches everything and several that damage files or omit decisions. No model or token is used, and the reported usage is invented.
 
 An edit counts as
 

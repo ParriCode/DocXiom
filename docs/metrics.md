@@ -12,6 +12,7 @@ records with `succeeded: false`. Successful cleanup is required for success.
 | Field | Meaning and use |
 | --- | --- |
 | `schema_version`, `docxiom_version` | Identify the measurement format and application version. |
+| `task` | `review` or `edit`. Compare tokens only between records with the same task. |
 | `knowledge_commit`, `sources` | Pin the documentation and source comparisons for repeatable cases. Source order follows configuration. |
 | `recorded_unix_ms` | Time the record was created, after analysis and before agent execution. |
 | `evidence_bytes` | UTF-8 bytes of TOON, included in the prompt. |
@@ -28,7 +29,7 @@ records with `succeeded: false`. Successful cleanup is required for success.
 | `agent_ms` | Subprocess and pipe exchange duration on successful execution. Failed attempts leave this null. |
 | `total_ms` | Analysis, workspace preparation, execution and explicit cleanup time, measured with a monotonic clock. Excludes metrics persistence and final presentation. |
 | `timeout_seconds` | Configured deadline for reproducible comparisons. |
-| `succeeded` | Whether the review returned nonempty output and workspace cleanup succeeded. |
+| `succeeded` | Whether the review returned text, or the edits passed every check, and workspace cleanup succeeded. |
 
 Unknown data is `null`, never an invented zero. A missing or invalid usage block
 warns without losing the review. Legacy plain-text adapters have no activity data.

@@ -1,6 +1,6 @@
 //! Local review measurements. Records contain counts and commit IDs, never note text or prompts.
 use crate::{
-    agent::{AgentActivity, AgentUsage},
+    agent::{AgentActivity, AgentUsage, Task},
     analysis::ScanReport,
 };
 use serde::Serialize;
@@ -44,11 +44,13 @@ impl Evaluation {
     }
 }
 
-/// Versioned measurements for one attempted agent review, including unsuccessful attempts.
+/// Versioned measurements for one attempted agent review or edit, including unsuccessful attempts.
 #[derive(Serialize)]
 pub struct ReviewMetrics {
     /// Record format version.
     pub schema_version: u8,
+    /// Whether the agent reviewed or edited the notes.
+    pub task: Task,
     /// DocXiom build version.
     pub docxiom_version: &'static str,
     /// Wall-clock record creation time as milliseconds since Unix epoch, if available.
@@ -86,9 +88,15 @@ pub struct ReviewMetrics {
 }
 
 impl ReviewMetrics {
-    pub(crate) fn new(report: &ScanReport, evidence_bytes: usize, timeout_seconds: u64) -> Self {
+    pub(crate) fn new(
+        task: Task,
+        report: &ScanReport,
+        evidence_bytes: usize,
+        timeout_seconds: u64,
+    ) -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
+            task,
             docxiom_version: env!("CARGO_PKG_VERSION"),
             recorded_unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)

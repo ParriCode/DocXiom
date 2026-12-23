@@ -24,13 +24,13 @@ Run `git status --short --branch` and preserve local work. Read the row relevant
 | Saved progress | [src/state.rs](src/state.rs), [tests/state.rs](tests/state.rs) | Last integrated commit per source and branch in `state.toml`. Scans read it. Only a successful integration may call `State::advance`. No CLI command calls it yet. `state show` and `state path <PATH / default>` inspect and configure the location. |
 | Git inspection | [Git API](src/git/mod.rs), [tests/git.rs](tests/git.rs) | Worktree inspection, committed changes and revision checks. Configuration uses the shared root resolver. |
 | Git writes | [write.rs](src/git/write.rs), [tests/git_write.rs](tests/git_write.rs) | Local branches, agent worktrees, selected commits and guarded fast-forwards. Review the [write contracts](docs/git-integration.md#write-contracts). |
-| Scan orchestration | [Architecture](docs/architecture.md) | [commands.rs](src/cli/commands.rs) handles `scan [--since REV] [--pretty / --toon / --agent]`. [src/workflow/](src/workflow/mod.rs) returns the agent review as data and holds the previews. [console.rs](src/cli/console.rs) renders terminal reports. Preserve raw TOON when piped. Only `integrate` and `run` remain previews. |
+| Scan orchestration | [Architecture](docs/architecture.md) | [commands.rs](src/cli/commands.rs) handles `scan [--since REV] [--pretty / --toon / --agent]`. [src/workflow/](src/workflow/mod.rs) returns agent reviews and [checked edits](docs/architecture.md#documentation-edits) as data and holds the previews. `propose_edits` has no command yet. [console.rs](src/cli/console.rs) renders terminal reports. Preserve raw TOON when piped. Only `integrate` and `run` remain previews. |
 
 Use **DocXiom** throughout the project. Check command dispatch and the manifest before documenting a command.
 
 ## Preserve these contracts
 
-- The `agent` CLI configures scripts, instructions and timeout. `instructions default` restores the [bundled documentation policy](resources/AGENTS.md). Keep it separate from this development guide and preserve custom policy files.
+- The `agent` CLI configures scripts, instructions and timeout. `instructions default` restores the bundled policies for [reviews](resources/AGENTS.md) and [edits](resources/EDIT.md). Keep it separate from this development guide and preserve custom policy files.
 
 - The CLI resolves `.docxiom/config.toml` relative to the process working directory. Configuration commands may create it. Keep `scan` read-only with `read_existing`. It reads saved progress unless `--since` is given and never writes it. A saved commit outside the branch history stops the scan. Only `scan --agent` writes review metrics. Use a temporary working directory and disposable Git repositories for examples and tests.
 - Follow the [module layers](docs/architecture.md#module-layers). Dependencies only point downwards. Library modules return data and never import `cli`.

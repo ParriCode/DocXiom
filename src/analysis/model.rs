@@ -10,6 +10,15 @@ use std::{
 };
 use vaultdb_core::{LinkGraph, Record};
 
+/// How much of each change the report keeps. Ranking always uses everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Detail {
+    /// The first lines, shortened for display and review.
+    Summary,
+    /// Every changed line in full, required before editing notes.
+    Complete,
+}
+
 /// Everything a scan needs. Later phases do not read Git or the filesystem.
 pub(super) struct Inputs {
     pub(super) knowledge: KnowledgeBase,
