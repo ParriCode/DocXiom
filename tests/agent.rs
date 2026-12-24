@@ -44,6 +44,7 @@ impl Fixture {
             script,
             instructions,
             timeout: 5,
+            ..AgentConfig::default()
         }
     }
 }
@@ -102,6 +103,9 @@ fn cli_switches_policies_without_running_the_script_or_overwriting_user_files() 
         ["agent", "instructions", "missing"],
         ["agent", "script", "rules.md"],
         ["agent", "timeout", "0"],
+        ["agent", "model", "--private_marker"],
+        ["agent", "model", "private_marker name"],
+        ["agent", "effort", "low;private_marker"],
     ] {
         assert_eq!(cli(&args).status.code(), Some(1));
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -251,4 +255,44 @@ fn adapter_usage_is_validated_without_changing_review_text() {
         assert_eq!(response.output, "Review completed");
         assert_eq!(response.usage.is_some(), valid);
     }
+}
+
+#[test]
+fn model_and_effort_reach_the_script_until_they_are_reset() {
+    let f = Fixture::new();
+    f.script("printf %s \"${DOCXIOM_MODEL-unset} ${DOCXIOM_EFFORT-unset}\"");
+    let path = f.0.join(".docxiom/config.toml");
+    let cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+            .current_dir(&f.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let received = || {
+        let config = DocxiomConfig::read_existing(&path).unwrap().agent.unwrap();
+        agent::execute(&config, Task::Review, &f.0, "")
+            .unwrap()
+            .output
+    };
+    cli(&["agent", "script", "agent script.sh"]);
+    assert!(cli(&["agent", "show"]).contains("Model: provider default"));
+    assert_eq!(received(), "unset unset");
+    cli(&["agent", "model", "gpt-6.1-terra"]);
+    assert!(cli(&["agent", "show"]).contains("Model: gpt-6.1-terra"));
+    assert_eq!(received(), "gpt-6.1-terra unset");
+    cli(&["agent", "effort", "low"]);
+    assert!(cli(&["agent", "show"]).contains("Effort: low"));
+    assert_eq!(received(), "gpt-6.1-terra low");
+    cli(&["agent", "effort", "default"]);
+    cli(&["agent", "model", "default"]);
+    assert_eq!(received(), "unset unset");
+    assert!(!fs::read_to_string(&path).unwrap().contains("model"));
+
+    // A hand-written option-like value must not reach the script either.
+    fs::write(&path, "[agent]\nmodel = \"--private_marker\"").unwrap();
+    let err = DocxiomConfig::read_existing(&path).unwrap_err();
+    assert!(!err.to_string().contains("private_marker"));
 }

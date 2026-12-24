@@ -22,3 +22,14 @@ fn agent_timeout_fits_the_configuration_format() {
         Some(Commands::Agent(AgentCommands::Timeout { seconds: 300 }))
     ));
 }
+
+#[test]
+fn run_waits_at_least_one_minute() {
+    for (arguments, expected) in [(vec![], 30), (vec!["--every", "5"], 5)] {
+        let cli = Cli::try_parse_from(["DocXiom", "run"].into_iter().chain(arguments)).unwrap();
+        assert!(matches!(cli.command, Some(Commands::Run { every }) if every == expected));
+    }
+    for value in ["0", "-1", "often"] {
+        assert!(Cli::try_parse_from(["DocXiom", "run", "--every", value]).is_err());
+    }
+}

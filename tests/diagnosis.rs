@@ -130,13 +130,13 @@ fn command_context_keeps_derived_guidance_and_details() {
     assert_eq!(base.code.to_string(), "AGENT-002");
     assert!(base.reason.as_deref().unwrap().contains("42"));
     assert!(base.detail_text().unwrap().contains("42s"));
-    let wrapped = docxiom::error::with_context(err, "private_marker");
-    let report = wrapped.diagnose().failure("Could not review the scan");
+    let report = DocXiomError::from(err)
+        .diagnose()
+        .failure("Could not review the scan");
     assert_eq!(report.reason, base.reason);
     assert_eq!(report.solution, base.solution);
     assert_eq!(report.detail_text(), base.detail_text());
     assert!(!report.to_string().contains("agent::execute"));
-    assert!(!format!("{report:?}").contains("private_marker"));
 }
 
 #[test]
@@ -200,11 +200,8 @@ fn command_conversion_forwards_the_entire_domain_report() {
     let command = dispatch(Err(domain)).unwrap_err();
     assert!(matches!(command, CliError::Library(_)));
     assert!(command.source().unwrap().is::<DocXiomError>());
-    assert_eq!(command.code().to_string(), "AGENT-002");
-    assert_eq!(command.reason(), expected.reason);
-    assert_eq!(command.solution(), expected.solution);
-    assert_eq!(command.details().as_deref(), expected.detail_text());
     let report = command.diagnose();
+    assert_eq!(report.code.to_string(), "AGENT-002");
     assert_eq!(format!("{report:#}"), format!("{expected:#}"));
     assert!(!format!("{report:#}").contains("private_marker"));
     assert!(
@@ -244,18 +241,15 @@ fn transparent_layers_preserve_domain_guidance_and_local_io_fallback() {
 
 #[test]
 fn nested_context_preserves_os_cause_and_cleanup_without_leaking_stage_labels() {
-    use docxiom::error::{CliError, with_context, with_secondary};
+    use docxiom::error::{CliError, with_secondary};
     use std::{error::Error, io};
 
     let original = io::Error::from_raw_os_error(2);
     let primary = Operation::Directory("private_marker".into()).failed(original);
-    let error = with_context(
-        with_secondary(
-            primary,
-            "private_marker",
-            io::Error::from(io::ErrorKind::PermissionDenied),
-        ),
+    let error = with_secondary(
+        primary,
         "private_marker",
+        io::Error::from(io::ErrorKind::PermissionDenied),
     );
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert_eq!(
@@ -274,9 +268,6 @@ fn nested_context_preserves_os_cause_and_cleanup_without_leaking_stage_labels() 
 
     let report = command.diagnose();
     assert_eq!(report.code.to_string(), "IO-001");
-    assert_eq!(command.reason(), report.reason);
-    assert_eq!(command.solution(), report.solution);
-    assert_eq!(command.details().as_deref(), report.detail_text());
     let plain = report.to_string();
     assert!(plain.contains("directory does not exist") && plain.contains("uncertain"));
     assert!(plain.contains("before retrying") && !plain.contains("OS code"));
@@ -296,8 +287,9 @@ fn operation_advice_keeps_defaults_when_only_the_reason_changes() {
     ] {
         let expected = operation.solution();
         let error = operation.failed(kind.into());
-        assert_eq!(error.solution(), expected);
-        assert!(error.reason().unwrap().contains(fragment));
+        let report = error.diagnose();
+        assert_eq!(report.solution, expected);
+        assert!(report.reason.unwrap().contains(fragment));
     }
 }
 
@@ -376,5 +368,60 @@ fn dispatch_sets_action_even_when_initialization_fails() {
             log.starts_with(&format!("ERROR [CFG-001] Could not {action}")),
             "{log}"
         );
+    }
+}
+
+mod sandbox;
+
+#[test]
+fn rejected_json_keeps_private_output_out_of_integration_diagnostics() {
+    let fixture = sandbox::agent::Fixture::named("service-port");
+    let root = fixture.temp.path().join("root");
+    for (body, code, hint) in [
+        ("echo private_marker", "EDIT-002", "one explained decision"),
+        (
+            r#"decide no | jq '.changes += [{action:"create",note:"../private_marker.md",content:"x",review:false,reason:"x"}]'"#,
+            "EDIT-008",
+            "relative .md",
+        ),
+        (
+            r#"decide no | jq '.changes += [{action:"create",note:"private_marker.md",content:"[[private_marker_missing]]",review:false,reason:"x"}]'"#,
+            "EDIT-006",
+            "incoming links",
+        ),
+        (
+            r#"decide no | jq '.changes[0]+={action:"edit",edits:[{find:"private_marker",replace:"x"}]}'"#,
+            "EDIT-004",
+            "unique matches",
+        ),
+    ] {
+        let config = fixture.config(body);
+        let script = config.agent.unwrap().script;
+        assert!(
+            Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+                .current_dir(&root)
+                .args(["agent", "script"])
+                .arg(script)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let plain = failure(&root, &["integrate"], false);
+        assert!(
+            plain.starts_with(&format!(
+                "ERROR [{code}] Could not integrate the documentation"
+            )),
+            "{plain}"
+        );
+        assert!(plain.contains(hint) && !plain.contains("Technical details"));
+        for args in [["-v", "integrate"], ["integrate", "--verbose"]] {
+            let verbose = failure(&root, &args, false);
+            assert!(
+                verbose.starts_with(&format!("{plain}\n  Technical details")),
+                "{verbose}"
+            );
+        }
+        assert!(!root.join(".docxiom/state.toml").exists());
     }
 }

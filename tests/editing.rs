@@ -1,8 +1,8 @@
 //! Measure documentation edits against the sandbox with simulated agents.
 //!
-//! The agent edits temporary copies named `note-N.md`, never the vault. These
-//! tests check the workflow and its measurement, so they spend no tokens. A real
-//! agent will be scored with the same [`score`] function.
+//! The agent proposes changes to inline notes named `note-N.md`, never the vault. These
+//! tests check the workflow and its measurement, so they spend no tokens. See
+//! `evaluation.rs` to score a real agent with the same functions.
 #![cfg(unix)]
 
 mod sandbox;
@@ -10,161 +10,24 @@ mod sandbox;
 use docxiom::{
     Diagnose,
     agent::AgentConfig,
-    metrics::Evaluation,
     workflow::{Proposal, propose_edits},
 };
-use sandbox::{Case, config, generate, read_notes, scenarios};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    os::unix::fs::PermissionsExt,
-    process::Command,
-};
+use sandbox::{agent::Fixture, config, read_notes, scenarios};
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
-type Notes = BTreeMap<String, String>;
-
-/// Result of one editing attempt.
-#[derive(Debug, Default, PartialEq)]
-struct Score {
-    corrected: BTreeSet<String>,
-    /// Relevant notes that keep outdated text or lack the correct one.
-    missed: BTreeSet<String>,
-    /// Other notes that were changed, created or deleted.
-    unexpected: BTreeSet<String>,
-}
-
-impl Score {
-    fn quality(&self) -> Evaluation {
-        Evaluation {
-            true_positives: self.corrected.len() as u64,
-            false_positives: self.unexpected.len() as u64,
-            false_negatives: self.missed.len() as u64,
-        }
-    }
-}
-
-fn score(case: &Case, before: &Notes, after: &Notes) -> Score {
-    let mut score = Score::default();
-    for (note, edit) in &case.relevant {
-        let corrected = after
-            .get(note)
-            .is_some_and(|text| !text.contains(&edit.before) && text.contains(&edit.after));
-        let notes = if corrected {
-            &mut score.corrected
-        } else {
-            &mut score.missed
-        };
-        notes.insert(note.clone());
-    }
-    score.unexpected = before
-        .keys()
-        .chain(after.keys())
-        .filter(|note| !case.relevant.contains_key(*note) && before.get(*note) != after.get(*note))
-        .cloned()
-        .collect();
-    score
-}
-
-/// Apply the expected replacements, as a perfect agent would.
-fn solve(case: &Case, notes: &Notes) -> Notes {
-    let mut solved = notes.clone();
-    for (note, edit) in &case.relevant {
-        let text = solved.get_mut(note).unwrap();
-        *text = text.replace(&edit.before, &edit.after);
-    }
-    solved
-}
-
-/// Shell commands shared by simulated agents. `$SOLUTION` is a corrected vault.
-const HELPERS: &str = r#"
-set -eu
-cat >/dev/null
-test "$DOCXIOM_TASK" = edit
-original() { sed -n "s/^\"$1\": \"\{0,1\}\(.*\.md\)\"\{0,1\}$/\1/p" index.toon; }
-decide() {
-    separator='{'
-    for note in note-*.md; do
-        printf '%s"%s":{"changed":%s,"reason":"Simulated"}' "$separator" "$note" "$($1 "$note")"
-        separator=','
-    done
-    printf '}'
-}
-yes() { echo true; }
-no() { echo false; }
-solve() {
-    if cmp -s "$1" "$SOLUTION/$(original "$1")"; then echo false; else
-        cp "$SOLUTION/$(original "$1")" "$1"
-        echo true
-    fi
-}
-"#;
-
-/// Generate one scenario and run a simulated agent through the real workflow.
-struct Fixture {
-    temp: tempfile::TempDir,
-    case: Case,
-    vault: Notes,
-}
-
-impl Fixture {
-    fn new(name: &str, case: Case) -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        generate(name, &temp.path().join("root"));
-        let vault = read_notes(&temp.path().join("root/docs"));
-        for (note, text) in solve(&case, &vault) {
-            let path = temp.path().join("solution").join(note);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        }
-        Self { temp, case, vault }
-    }
-
-    fn named(name: &str) -> Self {
-        let (_, case) = scenarios().into_iter().find(|(n, _)| n == name).unwrap();
-        Self::new(name, case)
-    }
-
-    fn edit(&self, body: &str) -> docxiom::Result<Option<Proposal>> {
-        let script = self.temp.path().join("agent.sh");
-        let solution = self.temp.path().join("solution");
-        let usage = r#"{"docxiom_agent":1,"review":"Done","usage":{"input_tokens":900,"output_tokens":100}}"#;
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nSOLUTION='{}'{HELPERS}{body}\nprintf '%s' '{usage}'\n",
-                solution.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let root = self.temp.path().join("root");
-        let mut config = config(&root);
-        config.agent = Some(AgentConfig {
-            script,
-            ..AgentConfig::default()
-        });
-        let result = propose_edits(&config, None);
-        assert_eq!(read_notes(&root.join("docs")), self.vault, "vault changed");
-        result
-    }
-
-    fn score(&self, proposal: &Proposal) -> Score {
-        let mut after = self.vault.clone();
-        for decision in &proposal.decisions {
-            if let Some(text) = &decision.text {
-                let note = decision.note.to_str().unwrap().to_owned();
-                after.insert(note, text.clone());
-            }
-        }
-        score(&self.case, &self.vault, &after)
-    }
+/// Propose edits and check that the vault stays untouched.
+fn edit(f: &Fixture, body: &str) -> docxiom::Result<Proposal> {
+    let result = propose_edits(&f.config(body), None);
+    let vault = read_notes(&f.temp.path().join("root/docs"));
+    assert_eq!(vault, f.vault, "vault changed");
+    result
 }
 
 #[test]
 fn a_correct_agent_solves_every_scenario() {
     for (name, case) in scenarios() {
         let f = Fixture::new(&name, case);
-        let proposal = f.edit("decide solve > decisions.json").unwrap().unwrap();
+        let proposal = edit(&f, "decide solve").unwrap();
         let score = f.score(&proposal);
         assert_eq!(
             score.corrected.len(),
@@ -176,7 +39,7 @@ fn a_correct_agent_solves_every_scenario() {
             "{name}: {score:?}"
         );
         assert!(proposal.decisions.iter().all(|d| d.reason == "Simulated"));
-        let usage = proposal.metrics.usage.unwrap();
+        let usage = proposal.metrics.unwrap().usage.unwrap();
         assert_eq!((usage.input_tokens, usage.output_tokens), (900, 100));
         assert_eq!(proposal.report.sources[0].omitted_lines, 0);
     }
@@ -187,16 +50,15 @@ fn wrong_edits_that_pass_the_checks_lower_the_score() {
     for (name, case) in scenarios() {
         let f = Fixture::new(&name, case);
         // Doing nothing is right only when readers need no update.
-        let idle = f.edit("decide no > decisions.json").unwrap().unwrap();
+        let idle = edit(&f, "decide no").unwrap();
         assert!(idle.decisions.iter().all(|d| d.text.is_none()));
         let idle = f.score(&idle);
         assert!(idle.corrected.is_empty() && idle.unexpected.is_empty());
         assert_eq!(idle.missed.len(), f.case.relevant.len(), "{name}");
 
         // Structural checks cannot detect useless edits, but the score does.
-        let noise =
-            "for note in note-*.md; do echo extra >> \"$note\"; done\ndecide yes > decisions.json";
-        let careless = f.score(&f.edit(noise).unwrap().unwrap());
+        let noise = "decide noise";
+        let careless = f.score(&edit(&f, noise).unwrap());
         assert_eq!(careless.missed.len(), f.case.relevant.len(), "{name}");
         assert!(!careless.unexpected.is_empty(), "{name}");
         assert_eq!(careless.quality().precision(), Some(0.0));
@@ -206,54 +68,42 @@ fn wrong_edits_that_pass_the_checks_lower_the_score() {
 #[test]
 fn damaged_proposals_are_rejected_as_a_whole() {
     let f = Fixture::named("service-port");
-    let solved = "decide solve > decisions.json\n";
-    for (body, code) in [
+    let cases = [
         ("", "EDIT-002"),
-        ("echo private_marker > decisions.json", "EDIT-002"),
+        ("echo private_marker", "EDIT-002"),
+        ("decide no | jq 'del(.changes[0])'", "EDIT-002"),
+        ("decide no | jq '.changes[0].reason=\"\"'", "EDIT-002"),
         (
-            r#"echo '{"note-1.md":{"changed":false,"reason":"x"}}' > decisions.json"#,
+            "decide no | jq '.changes[0].note=\"../private_marker\"'",
             "EDIT-002",
         ),
+        ("decide no | jq '.changes += [.changes[0]]'", "EDIT-002"),
+        ("decide no | jq '.changes[0].action=\"rename\"'", "EDIT-002"),
+        ("decide no | jq '.changes[0].content=\"extra\"'", "EDIT-002"),
+        ("decide yes", "EDIT-004"),
         (
-            "decide no | sed 's/Simulated//' > decisions.json",
-            "EDIT-002",
-        ),
-        (
-            "decide no | sed 's/note-1/note-99/' > decisions.json",
-            "EDIT-002",
-        ),
-        (
-            "decide solve > decisions.json; echo x > private_marker.md",
-            "EDIT-003",
-        ),
-        ("decide solve > decisions.json; rm note-1.md", "EDIT-003"),
-        (
-            "decide solve > decisions.json; rm note-1.md; ln -s /etc/passwd note-1.md",
-            "EDIT-003",
-        ),
-        ("decide yes > decisions.json", "EDIT-004"),
-        (
-            "decide no > decisions.json; echo private_marker >> note-1.md",
+            r#"decide no | jq '.changes[0]+={action:"edit",edits:[{find:"private_marker",replace:"x"}]}'"#,
             "EDIT-004",
         ),
         (
-            "echo text > note-1.md; decide no | sed '1s/false/true/' > decisions.json",
+            r#"decide no | jq '.changes[0]+={action:"edit",edits:[{find:"---",replace:"x"}]}'"#,
+            "EDIT-004",
+        ),
+        (
+            r#"decide no | jq '.changes[0]+={action:"edit",edits:[{find:"tipo:",replace:"x"},{find:"tipo",replace:"y"}]}'"#,
+            "EDIT-004",
+        ),
+        (
+            r#"decide no | jq '.changes[0]+={action:"rewrite",content:"text"}'"#,
             "EDIT-005",
         ),
         (
-            "sed -i.bak 's/^tipo:.*/tipo: [private_marker/' note-1.md; rm *.bak; decide no | sed '1s/false/true/' > decisions.json",
-            "EDIT-005",
-        ),
-        (
-            "echo '[[private_marker]]' >> note-1.md; decide no | sed '1s/false/true/' > decisions.json",
+            r#"decide noise | jq '.changes[0].content+="[[private_marker]]"'"#,
             "EDIT-006",
         ),
-        (
-            "printf '\\377' >> note-1.md; decide no | sed '1s/false/true/' > decisions.json",
-            "EDIT-007",
-        ),
-    ] {
-        let Err(error) = f.edit(body) else {
+    ];
+    for (body, code) in cases {
+        let Err(error) = edit(&f, body) else {
             panic!("accepted: {body}")
         };
         let report = error
@@ -264,8 +114,10 @@ fn damaged_proposals_are_rejected_as_a_whole() {
         assert!(!format!("{report:#}").contains("private_marker"), "{body}");
     }
     // A valid new link and a failed attempt before it do not block a good proposal.
-    let linked = f.edit(&format!("{solved}echo '[[Glosario]]' >> note-1.md\ndecide yes >/dev/null\nsed -i.bak 's/\"note-1.md\":{{\"changed\":false/\"note-1.md\":{{\"changed\":true/' decisions.json; rm *.bak"));
-    assert!(linked.unwrap().unwrap().decisions[0].text.is_some());
+    let linked = edit(&f,r#"decide no | jq '.changes[0]+={review:true,action:"edit",edits:[{find:"8 horas",replace:"9 horas"},{find:"email",replace:"[[Glosario]]"}]}'"#).unwrap();
+    let first = &linked.decisions[0];
+    let text = first.text.as_ref().unwrap();
+    assert!(first.review && text.contains("9 horas") && text.contains("[[Glosario]]"));
 
     // Rejected attempts also spend tokens, so their usage is recorded.
     let metrics = f.temp.path().join("root/.docxiom/metrics");
@@ -273,7 +125,7 @@ fn damaged_proposals_are_rejected_as_a_whole() {
         .unwrap()
         .map(|entry| serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
         .collect();
-    assert_eq!(records.len(), 15);
+    assert_eq!(records.len(), cases.len() + 1);
     assert!(
         records
             .iter()
@@ -303,7 +155,7 @@ fn edits_receive_complete_changes_or_none() {
     };
     // The last line is beyond the 40 that a review shows.
     change(&format!("{}last_marker = 1\n", "filler = 0\n".repeat(60)));
-    let proposal = f.edit("decide no > decisions.json").unwrap().unwrap();
+    let proposal = edit(&f, "decide no").unwrap();
     assert!(
         proposal.report.sources[0]
             .changes
@@ -312,10 +164,10 @@ fn edits_receive_complete_changes_or_none() {
     );
 
     change(&"filler = 1\n".repeat(20_000));
-    let error = f.edit("exit 9").err().unwrap();
+    let error = edit(&f, "exit 9").err().unwrap();
     assert_eq!(error.diagnose().code.to_string(), "EDIT-001");
 
-    // Without related notes there is nothing to edit, so the agent never starts.
+    // With an empty revision range there are no source changes, so the agent never starts.
     fs::remove_dir_all(f.temp.path().join("root/.docxiom/metrics")).unwrap();
     change("zzqx\n");
     let mut unrelated = config(&f.temp.path().join("root"));
@@ -323,11 +175,12 @@ fn edits_receive_complete_changes_or_none() {
         script: "/missing".into(),
         ..AgentConfig::default()
     });
-    assert!(propose_edits(&unrelated, Some("HEAD")).unwrap().is_none());
+    let proposal = propose_edits(&unrelated, Some("HEAD")).unwrap();
+    assert!(proposal.decisions.is_empty() && proposal.metrics.is_none());
 }
 
 #[test]
-fn codex_can_write_only_during_an_edit() {
+fn codex_is_read_only_and_uses_a_schema_for_edits() {
     let temp = tempfile::tempdir().unwrap();
     let fake = temp.path().join("codex");
     // The arguments return as the review text.
@@ -357,5 +210,9 @@ printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}' "
         assert!(arguments(task).contains("--sandbox read-only"));
     }
     let edit = arguments("edit");
-    assert!(edit.contains("--sandbox workspace-write") && edit.contains("exclude_slash_tmp=true"));
+    assert!(
+        edit.contains("--sandbox read-only")
+            && edit.contains("--output-schema")
+            && !edit.contains("workspace-write")
+    );
 }

@@ -256,6 +256,7 @@ fn registration_failure_reports_the_existing_checkout() {
     assert!(dest.join(".git").is_file(), "{err}");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("worktree created"), "{err}");
-    assert!(err.to_string().contains("git worktree list"));
+    let report = docxiom::Diagnose::diagnose(&err);
+    assert!(report.solution.unwrap().contains("git worktree list"));
     assert_eq!(git(&dest, &["branch", "--show-current"]), "docs-update");
 }

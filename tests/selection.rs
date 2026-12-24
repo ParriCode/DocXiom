@@ -7,7 +7,8 @@
 
 mod sandbox;
 
-use docxiom::{analysis, cli::console, metrics::Evaluation};
+use docxiom::{analysis, metrics::Evaluation};
+use sandbox::display::{BOLD, DIM, GREEN, RED, bar, paint, wrap};
 use sandbox::{Baseline, Case, Edit, ROOT, config, generate, read_notes, scenarios, script};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,36 +45,6 @@ fn evaluate(relevant: &BTreeMap<String, Edit>, selected: &[String]) -> (Baseline
     (result, quality)
 }
 
-const GREEN: &str = "32";
-const YELLOW: &str = "33";
-const RED: &str = "31";
-const DIM: &str = "2";
-const BOLD: &str = "1";
-
-/// Pad before calling: ANSI codes would count towards the format width.
-fn paint(code: &str, text: &str) -> String {
-    if console::color_enabled(&std::io::stdout()) {
-        format!("\x1b[{code}m{text}\x1b[0m")
-    } else {
-        text.to_owned()
-    }
-}
-
-/// Draw a fixed-width bar. A ratio without a reference stays empty.
-fn bar(value: Option<f64>) -> String {
-    let Some(value) = value else {
-        return paint(DIM, &format!("{:<10} {:>4}", "··········", "n/a"));
-    };
-    let filled = (value * 10.0).round() as usize;
-    let color = match value {
-        v if v >= 0.8 => GREEN,
-        v if v >= 0.4 => YELLOW,
-        _ => RED,
-    };
-    let blocks = "█".repeat(filled) + &"░".repeat(10 - filled);
-    paint(color, &format!("{blocks} {:>3.0}%", value * 100.0))
-}
-
 fn row(name: &str, quality: &Evaluation) -> String {
     let found = quality.true_positives;
     let expected = found + quality.false_negatives;
@@ -101,21 +72,13 @@ fn details(name: &str, case: &Case, selected: &[String], missed: &BTreeSet<Strin
     for note in missed {
         text += &paint(RED, &format!("    ✗ miss {note}\n"));
     }
-    let mut line = String::from("    + extra");
     let extra: Vec<_> = selected
         .iter()
         .filter(|note| !case.relevant.contains_key(*note))
+        .map(String::as_str)
         .collect();
-    for (i, note) in extra.iter().enumerate() {
-        let separator = if i + 1 < extra.len() { "," } else { "" };
-        if line.chars().count() + note.chars().count() + 2 > 76 {
-            text += &paint(DIM, &format!("{line}\n"));
-            line = " ".repeat(10);
-        }
-        line += &format!(" {note}{separator}");
-    }
     if !extra.is_empty() {
-        text += &paint(DIM, &format!("{line}\n"));
+        text += &paint(DIM, &wrap("    + extra ", &extra.join(", ")));
     }
     text
 }

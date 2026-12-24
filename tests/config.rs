@@ -206,10 +206,7 @@ fn invalid_entries_are_rejected_on_load_and_save() {
 fn cleanup_failure_preserves_the_original_error_and_both_diagnostics() {
     use docxiom::DocXiomError;
     let error = docxiom::error::with_secondary(
-        docxiom::error::with_context(
-            io::Error::from(io::ErrorKind::PermissionDenied),
-            "cannot replace configuration",
-        ),
+        docxiom::error::Operation::Cleanup.failed(io::ErrorKind::PermissionDenied.into()),
         "cannot remove temporary file",
         io::Error::from(io::ErrorKind::DirectoryNotEmpty),
     );
@@ -218,7 +215,7 @@ fn cleanup_failure_preserves_the_original_error_and_both_diagnostics() {
     assert!(matches!(error.cleanup(), Some(cleanup)
         if cleanup.kind() == io::ErrorKind::DirectoryNotEmpty));
     let diagnostic = error.to_string();
-    assert!(diagnostic.contains("cannot replace configuration"));
+    assert!(diagnostic.contains("cannot remove review workspace"));
     assert!(diagnostic.contains("cannot remove temporary file"));
 }
 

@@ -38,6 +38,8 @@ fn records_are_private_and_failed_writes_do_not_leave_partial_json() {
         succeeded: false,
         total_ms: 10,
         agent_ms: None,
+        configured_model: None,
+        configured_effort: None,
         timeout_seconds: 30,
         evidence_bytes: 20,
         prompt_bytes: None,

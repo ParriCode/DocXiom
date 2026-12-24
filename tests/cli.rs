@@ -29,56 +29,26 @@ fn clap_metadata_and_invalid_arguments_never_initialize_configuration() {
 }
 
 #[test]
-fn workflow_commands_trace_only_the_planned_calls() {
-    for name in ["integrate", "run"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+fn integrations_require_existing_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = |name: &str| {
+        Command::new(env!("CARGO_BIN_EXE_DocXiom"))
+            .current_dir(dir.path())
             .arg(name)
-            .env("NO_COLOR", "1")
             .output()
-            .unwrap();
-        let log = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && output.stdout.is_empty(),
-            "{name}"
-        );
-        let calls: Vec<_> = log
-            .lines()
-            .map(|line| {
-                assert!(
-                    line.contains("WARN")
-                        && (line.ends_with("is not implemented yet")
-                            || line.ends_with("skipped in workflow preview")),
-                    "{line}"
-                );
-                line.split_whitespace().nth(1).unwrap()
-            })
-            .collect();
-        assert_eq!(calls[0], name);
-        let stages: Vec<_> = calls
-            .iter()
-            .copied()
-            .filter(|call| {
-                matches!(
-                    *call,
-                    "scan" | "integrate" | "update_documentation" | "git::merge_into_integrate"
-                )
-            })
-            .collect();
-
-        assert_eq!(
-            stages,
-            [
-                "integrate",
-                "scan",
-                "update_documentation",
-                "scan",
-                "git::merge_into_integrate"
-            ]
-        );
-        assert!(calls.contains(&"git::committed_diff"));
-        // Progress moves only after the merge.
-        assert_eq!(calls.last(), Some(&"state::advance"));
+            .unwrap()
+    };
+    for (name, action) in [
+        ("integrate", "Could not integrate the documentation"),
+        ("run", "Could not keep the documentation up to date"),
+    ] {
+        let out = cli(name);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(log.contains(&format!("[IO-003] {action}")), "{log}");
     }
+    assert!(!dir.path().join(".docxiom").exists());
 }
 
 #[cfg(unix)]

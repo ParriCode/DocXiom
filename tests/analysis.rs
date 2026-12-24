@@ -53,6 +53,7 @@ fn codex_review_uses_only_ranked_committed_notes_and_explicit_opt_in() {
     fs::write(&fake,r#"#!/bin/sh
 set -eu
 echo called >> "$TEST_LOG"
+echo "$*" > "$TEST_LOG.args"
 case "$*" in *"exec "*"--sandbox read-only"*) ;; *) exit 5;; esac
 test "$PWD" = "$DOCXIOM_WORKSPACE"
 test ! -e AGENTS.md
@@ -90,7 +91,18 @@ printf '%s\n' '{"type":"thread.started","model":"fixture-model"}' '{"type":"item
     );
     assert!(!calls.exists());
     assert!(!root.join(".docxiom/metrics").exists());
+    assert!(cli(&["scan", "--agent"]).status.success());
+    let args = || fs::read_to_string(root.join("calls.args")).unwrap();
+    assert!(!args().contains("--model"));
+    fs::remove_dir_all(root.join(".docxiom/metrics")).unwrap();
+    assert!(cli(&["agent", "model", "gpt-6.1-terra"]).status.success());
+    assert!(cli(&["agent", "effort", "low"]).status.success());
     let review = cli(&["scan", "--agent"]);
+    assert!(
+        args().contains(
+            "--sandbox read-only --model gpt-6.1-terra -c model_reasoning_effort=low --cd"
+        )
+    );
     assert!(
         review.status.success(),
         "{}",
@@ -117,7 +129,10 @@ printf '%s\n' '{"type":"thread.started","model":"fixture-model"}' '{"type":"item
     assert_eq!(record["succeeded"], true);
     assert_eq!(record["activity"]["tool_calls"], 1);
     assert_eq!(record["activity"]["completed_turns"], 1);
+    // The requested model never replaces what the provider reported.
     assert_eq!(record["activity"]["model"], "fixture-model");
+    assert_eq!(record["configured_model"], "gpt-6.1-terra");
+    assert_eq!(record["configured_effort"], "low");
     assert!(record["activity"]["model_calls"].is_null());
     assert!(record["selection_evaluation"].is_null());
     assert!(record["review_evaluation"].is_null());
@@ -164,7 +179,7 @@ printf '%s\n' '{"type":"thread.started","model":"fixture-model"}' '{"type":"item
     fs::write(&fake, valid_fake).unwrap();
     assert_eq!(
         fs::read_to_string(&calls).unwrap(),
-        "called\ncalled\ncalled\ncalled\n"
+        "called\ncalled\ncalled\ncalled\ncalled\n"
     );
     assert_eq!(
         fs::read_to_string(vault.join("AGENTS.md")).unwrap(),

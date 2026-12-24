@@ -1,6 +1,10 @@
 //! Shared access to the fictional repositories in `sandbox/`.
 //! Every call generates new Git repositories in a directory chosen by the test.
 
+#[cfg(unix)]
+pub mod agent;
+pub mod display;
+
 use docxiom::config::DocxiomConfig;
 use serde::Deserialize;
 use std::{
@@ -13,7 +17,7 @@ use std::{
 pub const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 /// Human expectations for one source change.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)] // Each test binary reads a different subset.
 pub struct Case {
@@ -32,10 +36,13 @@ pub struct Edit {
     pub before: String,
     /// Text that must replace every occurrence.
     pub after: String,
+    /// Other wordings with the same meaning, such as `una hora` for `1 hora`.
+    #[serde(default)]
+    pub equivalent: Vec<String>,
 }
 
 /// Selection accepted for the current ranking, not the desired result.
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Default, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Baseline {
     pub missed: BTreeSet<String>,
