@@ -1,0 +1,7 @@
+summary = "Build output is ignored. Readers need no update."
+
+[relevant]
+
+[baseline]
+missed = []
+false_positives = 2

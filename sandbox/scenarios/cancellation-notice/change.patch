@@ -1,0 +1,26 @@
+diff --git a/config/app.toml b/config/app.toml
+index 8d68d79..37dc6ab 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -7,7 +7,7 @@ request_timeout = 30
+ [bookings]
+ max_booking_days = 90
+ slot_minutes = 30
+-cancellation_notice_hours = 24
++cancellation_notice_hours = 48
+ 
+ [auth]
+ token_ttl_hours = 8
+diff --git a/src/bookings.rs b/src/bookings.rs
+index 60dcfed..769f6f0 100644
+--- a/src/bookings.rs
++++ b/src/bookings.rs
+@@ -15,7 +15,7 @@ pub fn create(config: &Config, user: UserId, request: NewBooking) -> Result<Book
+     Booking::insert(user, request)
+ }
+ 
+-/// Cancel a booking. Requires at least 24 hours of notice.
++/// Cancel a booking. Requires at least 48 hours of notice.
+ pub fn cancel(config: &Config, user: UserId, id: BookingId) -> Result<()> {
+     let booking = Booking::owned_by(user, id)?;
+     if booking.hours_until_start() < config.bookings.cancellation_notice_hours {

@@ -1,0 +1,33 @@
+diff --git a/src/main.rs b/src/main.rs
+index 002da93..deb9516 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,7 +1,7 @@
+-mod auth;
+ mod bookings;
+ mod notifications;
+ mod routes;
++mod session;
+ 
+ fn main() {
+     let config = Config::load("config/app.toml");
+diff --git a/src/routes.rs b/src/routes.rs
+index bc7795f..ecd1f52 100644
+--- a/src/routes.rs
++++ b/src/routes.rs
+@@ -1,9 +1,9 @@
+-use crate::{auth, bookings};
++use crate::{bookings, session};
+ 
+ /// Register every public endpoint.
+ pub fn serve(config: &Config) {
+     let app = Router::new()
+-        .post("/login", auth::login)
++        .post("/login", session::login)
+         .get("/rooms", bookings::list_rooms)
+         .get("/bookings", bookings::list)
+         .post("/bookings", bookings::create)
+diff --git a/src/auth.rs b/src/session.rs
+similarity index 100%
+rename from src/auth.rs
+rename to src/session.rs

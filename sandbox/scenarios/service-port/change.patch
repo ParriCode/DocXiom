@@ -1,0 +1,25 @@
+diff --git a/config/app.toml b/config/app.toml
+index 8d68d79..933f7aa 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -1,6 +1,6 @@
+ [server]
+ host = "0.0.0.0"
+-port = 8080
++port = 9090
+ # Seconds before an unfinished request is aborted.
+ request_timeout = 30
+ 
+diff --git a/deploy/compose.yml b/deploy/compose.yml
+index 1747646..17c24e6 100644
+--- a/deploy/compose.yml
++++ b/deploy/compose.yml
+@@ -2,7 +2,7 @@ services:
+   api:
+     image: rooms-api:latest
+     ports:
+-      - "8080:8080"
++      - "9090:9090"
+     depends_on:
+       - db
+   db:

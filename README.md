@@ -1,48 +1,82 @@
-# SynXiom
+# DocXiom
 
-SynXiom is an open source system for keeping documentation and knowledge
-bases synchronized with code, repositories, and other information sources.
+DocXiom finds Markdown notes that a code commit may have made outdated.
+It compares local Git repositories with a separate repository of notes, such
+as an Obsidian vault. You can inspect the matches offline or ask an agent to
+propose changes on a branch you review.
 
-The project combines deterministic analysis with configurable AI agents to
-identify relevant changes, detect outdated documentation, and propose useful
-updates while preserving the user's existing knowledge and conventions.
+> [!WARNING]
+> **DocXiom is experimental.** Start with the [sandbox](sandbox/README.md).
+> A proposal can contain incorrect instructions or delete a note. Review the
+> diff before merging.
 
-## Project goals
+## Scan local commits
 
-SynXiom is designed to be:
+From the DocXiom checkout, use Git and a recent stable Rust toolchain.
+Replace both paths with local Git repositories that have at least one commit.
 
-- Local-first and self-hosted.
-- Privacy-conscious and model-agnostic.
-- Modular and extensible.
-- Traceable and configurable.
-- Careful with existing documentation and AI usage.
+```bash
+cargo run -- add /path/to/code
+cargo run -- set /path/to/notes
+cargo run -- scan --pretty
+```
 
-Whenever possible, SynXiom should use deterministic analysis before asking an
-AI agent to reason about a change.
+Repeat `add` for each source. Run commands from the same directory because
+DocXiom looks for `.docxiom/config.toml` there. Use `cargo run -- list` to
+check which repositories you selected.
 
-## Planned capabilities
+The first scan shows the latest commit on the current branch of each source. Later scans
+start at the last successful integration. To inspect a different range, use
+`cargo run -- scan --since HEAD~3` if every source has that much history.
+Scans never advance progress. Uncommitted edits are excluded.
 
-The project is intended to support:
+## Choose what the agent can do
 
-- Monitoring one or more Git repositories.
-- Detecting relevant code and documentation changes.
-- Maintaining Markdown-based knowledge bases, including Obsidian vaults.
-- Validating links, metadata, and document relationships.
-- Generating documentation proposals for review.
-- Running with different levels of autonomy.
-- Integrating with AI agents and external tools through well-defined
-  interfaces.
+| Command | Result |
+| --- | --- |
+| `cargo run -- scan` | Local report. Piping stdout gives raw TOON. |
+| `cargo run -- scan --agent` | Written review of the highest-ranked matches. |
+| `cargo run -- integrate` | Checked proposals on the local `integrate` branch in the notes repository. |
 
-These capabilities are part of the project direction and are not yet
-implemented.
+The last two commands send committed changes and related notes to your
+provider and may incur charges. Integration also sends **all committed Markdown
+paths** and can request new notes even when the scan finds no matches.
 
-## Development status
+The bundled [Codex adapter](scripts/codex.sh) needs Unix, Bash, `jq` and a
+signed-in Codex CLI. Only select scripts you trust. They run with your permissions.
 
-SynXiom is currently in the project specification and architecture phase.
-The first objective is to define a small, maintainable foundation before
-starting production implementation.
+```bash
+cargo run -- agent script ./scripts/codex.sh
+cargo run -- agent show
+cargo run -- integrate
+```
 
-## License
+## Review and merge
 
-SynXiom is distributed under the Apache License 2.0. See [LICENSE](LICENSE)
-for the complete license text.
+Read **Needs review** in the terminal first. It includes every deletion and
+can flag unchanged notes that won't appear in the diff. In the **notes
+repository**, inspect the branch and your local work.
+
+```bash
+git status --short
+git diff --name-status HEAD...integrate
+git diff HEAD...integrate
+```
+
+When your working tree is clean and you accept the proposal, run
+`git merge integrate`. DocXiom leaves this step to you. Pending proposals
+accumulate on `integrate` and progress advances even before you merge.
+
+Back in the DocXiom directory, `cargo run -- state show` displays progress.
+For periodic updates, `cargo run -- run --every 30` waits 30 minutes after
+each cycle. The first failure stops the loop. Ctrl+C finishes the current cycle.
+
+## Guides
+
+- [Try a port change and measure edit quality](sandbox/README.md)
+- [Understand why a note matched](docs/analysis.md)
+- [Inspect branches and recover from integration errors](docs/git-integration.md)
+- [Configure an agent or write an adapter](docs/architecture.md#external-agent)
+- [Interpret timing and token counts](docs/metrics.md)
+
+[Apache License 2.0](LICENSE)

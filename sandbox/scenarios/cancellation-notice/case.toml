@@ -1,0 +1,12 @@
+summary = "Users must cancel 48 hours ahead instead of 24."
+
+[relevant]
+"API de reservas.md" = { before = "24 horas", after = "48 horas" }
+"Configuración.md" = { before = "| `cancellation_notice_hours` | 24 |", after = "| `cancellation_notice_hours` | 48 |" }
+"Política de cancelación.md" = { before = "24 horas", after = "48 horas" }
+"Preguntas frecuentes.md" = { before = "24 horas", after = "48 horas" }
+
+[baseline]
+missed = []
+false_positives = 8
+first_relevant = 1
