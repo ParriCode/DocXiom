@@ -17,13 +17,7 @@ use vaultdb_core::{LinkGraph, Record, Value, frontmatter};
 /// Check the configuration, then load the vault and all sources in order.
 /// Any failure stops the scan before analysis.
 pub(super) fn inputs(config: &DocxiomConfig, since: Option<&str>) -> Result<Inputs> {
-    let vault = config
-        .git_knowledge_database
-        .as_deref()
-        .ok_or(AnalysisError::MissingKnowledgeBase)?;
-    if config.git_repositories.is_empty() {
-        return Err(AnalysisError::MissingSources.into());
-    }
+    let vault = required_vault(config)?;
     // An explicit revision stays usable while the saved progress needs repair.
     let state = match since {
         Some(_) => State::default(),
@@ -36,6 +30,18 @@ pub(super) fn inputs(config: &DocxiomConfig, since: Option<&str>) -> Result<Inpu
         .map(|repo| source_changes(repo, since, &state).map_err(|e| e.scoped(Some(&repo.name))))
         .collect::<Result<_>>()?;
     Ok(Inputs { knowledge, sources })
+}
+
+/// Return the knowledge repository after checking that both roles are configured.
+pub(crate) fn required_vault(config: &DocxiomConfig) -> Result<&Path> {
+    let vault = config
+        .git_knowledge_database
+        .as_deref()
+        .ok_or(AnalysisError::MissingKnowledgeBase)?;
+    if config.git_repositories.is_empty() {
+        return Err(AnalysisError::MissingSources.into());
+    }
+    Ok(vault)
 }
 
 fn head(root: &Path) -> Result<String> {

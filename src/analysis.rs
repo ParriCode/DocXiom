@@ -21,9 +21,8 @@ mod references;
 mod search;
 mod synthesis;
 
-pub(crate) use links::adds_broken_link;
-pub(crate) use load::frontmatter_fields;
 pub use load::load_knowledge_base;
+pub(crate) use load::{frontmatter_fields, required_vault};
 pub(crate) use model::Detail;
 pub use model::{AnalysisReport, BaseOrigin, Change, DocumentMatch, KnowledgeBase, ScanReport};
 pub use references::{Reference, extract_references};
@@ -52,6 +51,20 @@ pub fn scan(config: &DocxiomConfig, since: Option<&str>) -> Result<String> {
 /// Returns configuration or snapshot errors as described in [`scan`].
 pub fn report(config: &DocxiomConfig, since: Option<&str>) -> Result<ScanReport> {
     run(config, since, Detail::Summary).map(|(_, report)| report)
+}
+
+impl KnowledgeBase {
+    /// All regular Markdown notes from the pinned snapshot, including unranked notes.
+    pub(crate) fn notes(&self) -> impl Iterator<Item = (&std::path::Path, &str)> {
+        self.records.iter().map(|r| {
+            (
+                r.path.as_path(),
+                r.raw_content
+                    .as_deref()
+                    .expect("load_knowledge_base stores every committed blob in raw_content"),
+            )
+        })
+    }
 }
 
 /// Run the three phases. The vault is returned because a review copies its notes.

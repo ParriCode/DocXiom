@@ -45,10 +45,14 @@ pub enum Commands {
     State(StateCommands),
     /// Shortcut for agent instructions.
     Instructions(InstructionsArgs),
-    /// Preview one integration cycle.
+    /// Update affected notes on the integrate branch.
     Integrate,
-    /// Preview one scheduled cycle.
-    Run,
+    /// Repeat integrate until a failure or Ctrl+C.
+    Run {
+        /// Minutes to wait after each cycle.
+        #[arg(long, value_name = "MINUTES", default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
+        every: u32,
+    },
     /// Generate a shell completion script.
     Completions {
         /// Target shell.
@@ -87,6 +91,16 @@ pub enum AgentCommands {
     },
     /// Select a custom policy or restore the bundled instructions.
     Instructions(InstructionsArgs),
+    /// Select the provider model.
+    Model {
+        /// Model identifier, or `default` to let the provider choose.
+        name: String,
+    },
+    /// Select the reasoning effort.
+    Effort {
+        /// Level accepted by the provider, such as `low`, or `default` to let it choose.
+        level: String,
+    },
     /// Set the maximum execution time.
     Timeout {
         /// Positive number of seconds representable in TOML.
@@ -157,6 +171,10 @@ pub fn arguments(
             "The agent command or its arguments are incomplete or invalid.",
             "Run DocXiom agent --help to check the available settings.",
         ),
+        (_, Some("run")) => (
+            "The interval must be a positive whole number of minutes.",
+            "For example, run DocXiom run --every 30.",
+        ),
         (_, Some("state")) => (
             "The state command or its arguments are incomplete or invalid.",
             "Run DocXiom state --help to check the available settings.",
@@ -172,6 +190,7 @@ pub fn arguments(
         Some("scan") => "Could not start the scan",
         Some("agent") if timeout => "Could not set the agent timeout",
         Some("agent" | "instructions") => "Could not process the agent settings",
+        Some("run") => "Could not start the periodic integration",
         Some("state") => "Could not process the state settings",
         _ => "Could not process the command",
     };

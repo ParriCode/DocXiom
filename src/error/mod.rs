@@ -14,15 +14,17 @@ mod config;
 mod context;
 mod edit;
 mod git;
+mod integrate;
 mod state;
 
 pub use agent::{AgentError, AgentFailure};
 pub use analysis::{AnalysisError, DocumentError};
 pub use cli::CliError;
 pub use config::ConfigError;
-pub use context::{ErrorContext, Operation, with_context, with_secondary};
+pub use context::{ErrorContext, Operation, with_secondary};
 pub use edit::EditError;
 pub use git::{GitDetail, GitError};
+pub use integrate::IntegrateError;
 pub use state::StateError;
 
 use errxiom::Diagnose;
@@ -62,6 +64,8 @@ pub enum DocXiomError {
     Git(#[from] GitError),
     /// An agent setting, process or response failed validation.
     Agent(#[from] AgentError),
+    /// An integration stopped before or just after publishing.
+    Integrate(#[from] IntegrateError),
     /// The agent's edits failed a check and were discarded.
     Edit(#[from] EditError),
     /// A committed Markdown path, body or header could not be decoded.

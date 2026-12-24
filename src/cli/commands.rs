@@ -12,6 +12,8 @@ use errxiom::{Result, ResultExt};
 use std::{
     io::{self, Write},
     path::Path,
+    sync::mpsc,
+    time::Duration,
 };
 use tracing::info;
 
@@ -62,8 +64,10 @@ pub fn execute(cli: Cli) -> Result<()> {
             info!("State location saved. Existing progress was not moved.");
         }
         Commands::Instructions(args) => configure_agent(AgentCommands::Instructions(args))?,
-        Commands::Integrate => workflow::integrate(),
-        Commands::Run => workflow::run(),
+        Commands::Integrate => integrate().context("Could not integrate the documentation")?,
+        Commands::Run { every } => {
+            run(every).context("Could not keep the documentation up to date")?
+        }
         Commands::Completions { shell } => {
             // Generate in memory so stdout failures propagate through write_result.
             let mut output = Vec::new();
@@ -100,9 +104,42 @@ fn config() -> Result<DocxiomConfig> {
     DocxiomConfig::load_config(CONFIG_PATH).diagnose()
 }
 
+/// Load settings for commands that must not create them.
+fn existing_config() -> Result<DocxiomConfig> {
+    DocxiomConfig::read_existing(Path::new(CONFIG_PATH)).diagnose()
+}
+
+/// Run one integration cycle and explain how to review it.
+fn integrate() -> Result<()> {
+    let config = existing_config()?;
+    if console::interactive() {
+        info!("Updating documentation…");
+    }
+    let result = workflow::integrate(&config).diagnose()?;
+    write_result(format_args!("{}", console::integration(&result)))
+}
+
+/// Repeat integrations. Settings are read again so changes apply to the next cycle.
+fn run(minutes: u32) -> Result<()> {
+    let (sender, stop) = mpsc::channel();
+    // The agent has its own process group and would survive an abrupt exit.
+    ctrlc::set_handler(move || {
+        info!("Stopping. A cycle in progress will finish first.");
+        // The receiver only disappears when the process is already ending.
+        let _ = sender.send(());
+    })
+    .context_as(CliError::CLI_007, "Could not prepare a safe stop")?;
+    let pause = Duration::from_secs(u64::from(minutes) * 60);
+    workflow::repeat(pause, &stop, || {
+        integrate()?;
+        info!("Next check in {minutes} min. Press Ctrl+C to stop.");
+        Ok(())
+    })
+}
+
 /// Print a report, TOON or an agent review. Unlike other commands, never create settings.
 fn scan(args: ScanArgs) -> Result<()> {
-    let config = DocxiomConfig::read_existing(Path::new(CONFIG_PATH)).diagnose()?;
+    let config = existing_config()?;
     let since = args.since.as_deref();
     let text = if args.agent {
         if console::interactive() {
@@ -146,6 +183,13 @@ fn configure_agent(command: AgentCommands) -> Result<()> {
             AgentOption::Instructions(args.path),
             "Could not select agent instructions",
         ),
+        AgentCommands::Model { name } => {
+            (AgentOption::Model(name), "Could not select the agent model")
+        }
+        AgentCommands::Effort { level } => (
+            AgentOption::Effort(level),
+            "Could not select the agent effort",
+        ),
         AgentCommands::Timeout { seconds } => (
             AgentOption::Timeout(seconds),
             "Could not set the agent timeout",
@@ -187,9 +231,11 @@ fn show_agent() -> Result<()> {
     } else {
         settings.script.display().to_string()
     };
+    let model = settings.model.as_deref().unwrap_or("provider default");
+    let effort = settings.effort.as_deref().unwrap_or("provider default");
     if console::interactive() {
         return write_result(format_args!(
-            "{}\n  Script         {}\n  Instructions   {}\n  Timeout        {} s",
+            "{}\n  Script         {}\n  Instructions   {}\n  Model          {model}\n  Effort         {effort}\n  Timeout        {} s",
             console::heading("Agent settings"),
             console::safe(&script),
             console::safe(&settings.instructions.display().to_string()),
@@ -197,7 +243,7 @@ fn show_agent() -> Result<()> {
         ));
     }
     write_result(format_args!(
-        "Script: {script}\nInstructions: {}\nTimeout: {} s",
+        "Script: {script}\nInstructions: {}\nModel: {model}\nEffort: {effort}\nTimeout: {} s",
         settings.instructions.display(),
         settings.timeout
     ))

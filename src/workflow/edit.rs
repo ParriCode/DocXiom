@@ -1,4 +1,4 @@
-//! Let the agent edit note copies and accept the result only if every check passes.
+//! Apply structured proposals to committed text in memory.
 //!
 //! The checks find structural damage. They cannot tell whether a new statement
 //! is true, so a person still reviews the resulting diff.
@@ -7,28 +7,38 @@ use super::session::{self, Session, copy_name};
 use crate::{
     Result,
     agent::Task,
-    analysis::{ScanReport, adds_broken_link, frontmatter_fields},
+    analysis::{ScanReport, frontmatter_fields},
     config::DocxiomConfig,
-    error::{EditError, Operation, note_label},
+    error::{EditError, note_label},
     metrics::ReviewMetrics,
 };
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
-    fs,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
-const DECISIONS: &str = "decisions.json";
-
 /// Accepted edits for one scan. Nothing has been written to the knowledge repository.
 pub struct Proposal {
-    /// One entry per candidate note, in snapshot order.
+    /// Candidate decisions in snapshot order followed by creations. Empty if the agent was not needed.
     pub decisions: Vec<Decision>,
-    /// Evidence sent to the agent, with the revisions this proposal is based on.
+    /// Evidence for the agent, with the revisions this proposal is based on.
     pub report: ScanReport,
-    /// Measurements, including token usage when the provider reported it.
-    pub metrics: ReviewMetrics,
+    /// Measurements and token usage, or `None` if the agent was not needed.
+    pub metrics: Option<ReviewMetrics>,
+}
+
+/// Validated operation in the dedicated documentation worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteAction {
+    /// Leave the original intact.
+    Keep,
+    /// Replace the committed text.
+    Update,
+    /// Write a new Markdown file.
+    Create,
+    /// Remove a selected committed note after checking incoming links.
+    Delete,
 }
 
 /// The agent's conclusion about one note.
@@ -36,112 +46,278 @@ pub struct Proposal {
 pub struct Decision {
     /// Path relative to the knowledge repository.
     pub note: PathBuf,
-    /// Complete new text, or `None` when the note stays as it is.
+    /// Operation selected after validation.
+    pub action: NoteAction,
+    /// Complete text for creates and updates, absent for keeps and deletions.
     pub text: Option<String>,
     /// Untrusted agent explanation. Escape it before display.
     pub reason: String,
+    /// Whether a person should resolve an uncertainty, even for an unchanged note.
+    pub review: bool,
 }
 
-/// Entry in the file written by the agent.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Declared {
-    changed: bool,
+struct Response {
+    changes: Vec<Change>,
+}
+
+#[derive(Deserialize)]
+struct Change {
+    note: String,
     reason: String,
+    review: bool,
+    #[serde(flatten)]
+    action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum Action {
+    Keep {},
+    Delete {},
+    Create { content: String },
+    Edit { edits: Vec<Replacement> },
+    Rewrite { content: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
+    find: String,
+    replace: String,
 }
 
 /// Ask the configured script to update the notes affected by one scan.
 ///
-/// The agent receives every changed line and edits temporary copies. Returns
-/// `None` without launching it when nothing changed or no note is related.
-/// A proposal can also contain only unchanged notes.
+/// The agent receives every changed line and every related note inline. It does
+/// not start when nothing changed. A change without matches can still warrant a new note.
 ///
 /// # Errors
 /// Returns [`EditError`] if the change is too large, a decision is missing or
-/// false, files were added or removed, or an edit damages frontmatter or links.
+/// invalid, a replacement is ambiguous, or an edit damages frontmatter or links.
 /// One failed check discards the whole proposal. Scan, workspace and agent
 /// failures are propagated.
-pub fn propose_edits(config: &DocxiomConfig, since: Option<&str>) -> Result<Option<Proposal>> {
-    let result = session::run(config, since, Task::Edit, |session| read_edits(&session))?;
-    Ok(result.map(|(decisions, report, metrics)| Proposal {
-        decisions,
+pub fn propose_edits(config: &DocxiomConfig, since: Option<&str>) -> Result<Proposal> {
+    let (report, result) = session::run(config, since, Task::Edit, |session| read_edits(&session))?;
+    let (decisions, metrics) = result.unzip();
+    Ok(Proposal {
+        decisions: decisions.unwrap_or_default(),
         report,
         metrics,
-    }))
+    })
 }
 
 fn read_edits(session: &Session) -> Result<Vec<Decision>> {
-    check_files(session)?;
-    let json =
-        fs::read(session.workspace.join(DECISIONS)).map_err(|e| Operation::Workspace.failed(e))?;
-    // The parser error can quote agent output, so keep only the category.
-    let mut declared: BTreeMap<String, Declared> =
-        serde_json::from_slice(&json).map_err(|_| EditError::Decisions)?;
+    let response: Response =
+        serde_json::from_str(&session.output).map_err(|_| EditError::Decisions)?;
+    let mut changes = BTreeMap::new();
+    let mut created = Vec::new();
+    let mut titles: BTreeSet<_> = session
+        .knowledge
+        .notes()
+        .filter_map(|(p, _)| p.file_stem()?.to_str().map(str::to_lowercase))
+        .collect();
+    for change in response.changes {
+        if change.reason.trim().is_empty() {
+            return Err(EditError::Decisions.into());
+        }
+        if let Action::Create { content } = change.action {
+            let path = PathBuf::from(&change.note);
+            let title = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or(EditError::Path)?;
+            if path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("AGENTS.md"))
+                || !change.note.ends_with(".md")
+                || title.trim().is_empty()
+                || !titles.insert(title.to_lowercase())
+                || change.note.split('/').any(|part| {
+                    part.is_empty()
+                        || part.starts_with('.')
+                        || part.trim() != part
+                        || part
+                            .chars()
+                            .any(|c| c.is_control() || r#"\:*?"<>|[]#"#.contains(c))
+                })
+            {
+                return Err(EditError::Path.into());
+            }
+            check_note("", "", &content)?;
+            created.push(Decision {
+                note: path,
+                action: NoteAction::Create,
+                text: Some(content),
+                reason: change.reason,
+                review: change.review,
+            });
+            continue;
+        }
+        if changes.insert(change.note.clone(), change).is_some() {
+            return Err(EditError::Decisions.into());
+        }
+    }
+    if changes.len() != session.notes.len() {
+        return Err(EditError::Decisions.into());
+    }
     let mut decisions = Vec::new();
     for (i, &(note, original)) in session.notes.iter().enumerate() {
-        let name = copy_name(i);
-        let Declared { changed, reason } = declared
-            .remove(&name)
-            .filter(|d| !d.reason.trim().is_empty())
-            .ok_or(EditError::Decisions)?;
-        let bytes =
-            fs::read(session.workspace.join(&name)).map_err(|e| Operation::Workspace.failed(e))?;
-        let text = String::from_utf8(bytes).map_err(|_| EditError::Encoding(note_label(note)))?;
-        if changed != (text != original) {
-            return Err(EditError::Mismatch(note_label(note)).into());
-        }
-        if changed {
-            check_note(session, note, original, &text)?;
+        let change = changes.remove(&copy_name(i)).ok_or(EditError::Decisions)?;
+        let mismatch = || EditError::Mismatch(note_label(note));
+        let (action, text) = match change.action {
+            Action::Keep {} => (NoteAction::Keep, None),
+            Action::Delete {} => (NoteAction::Delete, None),
+            Action::Rewrite { content } => (NoteAction::Update, Some(content)),
+            Action::Edit { edits } => (
+                NoteAction::Update,
+                Some(apply(original, edits).ok_or_else(mismatch)?),
+            ),
+            Action::Create { .. } => return Err(EditError::Decisions.into()),
+        };
+        if let Some(new) = &text {
+            check_note(&note_label(note), original, new)?;
         }
         decisions.push(Decision {
             note: note.to_owned(),
-            text: changed.then_some(text),
-            reason,
+            action,
+            text,
+            reason: change.reason,
+            review: change.review || action == NoteAction::Delete,
         });
     }
-    if !declared.is_empty() {
-        return Err(EditError::Decisions.into());
+    let destinations: BTreeSet<_> = created.iter().map(|d| d.note.as_path()).collect();
+    if created
+        .iter()
+        .any(|d| d.note.ancestors().skip(1).any(|p| destinations.contains(p)))
+    {
+        return Err(EditError::Path.into());
     }
+    decisions.extend(created);
+    check_links(session, &decisions)?;
     Ok(decisions)
 }
 
-/// Require exactly the supplied files plus the decisions, without following symlinks.
-fn check_files(session: &Session) -> Result<()> {
-    let failed = |e| Operation::Workspace.failed(e);
-    let mut copies = 0;
-    let mut decided = false;
-    for entry in fs::read_dir(session.workspace).map_err(failed)? {
-        let entry = entry.map_err(failed)?;
-        let name = entry.file_name();
-        // A symlink could replace a note with any file readable by the user.
-        if !entry.file_type().map_err(failed)?.is_file() {
-            return Err(EditError::Files.into());
+// Resolve all ranges against the snapshot so replacements cannot feed later edits.
+fn apply(original: &str, edits: Vec<Replacement>) -> Option<String> {
+    let mut ranges = Vec::new();
+    for Replacement { find, replace } in edits {
+        let start = original.find(&find)?;
+        // rfind also detects overlapping occurrences such as "aa" in "aaa".
+        if find.is_empty() || find == replace || original.rfind(&find)? != start {
+            return None;
         }
-        if name == DECISIONS {
-            decided = true;
-        } else if (0..session.notes.len()).any(|i| name == *copy_name(i)) {
-            copies += 1;
-        } else if name != "index.toon" {
-            return Err(EditError::Files.into());
-        }
+        ranges.push((start, start + find.len(), replace));
     }
-    if copies != session.notes.len() {
-        return Err(EditError::Files.into());
+    ranges.sort_unstable_by_key(|r| r.0);
+    let mut result = String::new();
+    let mut cursor = 0;
+    for (start, end, replace) in ranges {
+        result.push_str(original.get(cursor..start)?);
+        result.push_str(&replace);
+        cursor = end;
     }
-    if !decided {
-        return Err(EditError::Decisions.into());
+    result.push_str(original.get(cursor..)?);
+    Some(result)
+}
+
+/// Compare the structure of an edited note with its original.
+fn check_note(label: &str, original: &str, text: &str) -> Result<()> {
+    if text.trim().is_empty() || text == original || text.contains('\0') {
+        return Err(EditError::Mismatch(label.to_owned()).into());
+    }
+    let had_fields = frontmatter_fields(original).is_ok_and(|fields| !fields.is_empty());
+    if !frontmatter_fields(text).is_ok_and(|fields| !had_fields || !fields.is_empty()) {
+        return Err(EditError::Frontmatter(label.to_owned()).into());
     }
     Ok(())
 }
 
-/// Compare the structure of an edited note with its original.
-fn check_note(session: &Session, note: &Path, original: &str, text: &str) -> Result<()> {
-    let had_fields = frontmatter_fields(original).is_ok_and(|fields| !fields.is_empty());
-    if !frontmatter_fields(text).is_ok_and(|fields| !had_fields || !fields.is_empty()) {
-        return Err(EditError::Frontmatter(note_label(note)).into());
+// Compare both snapshots so unrelated pre-existing broken links stay out of scope.
+fn check_links(session: &Session, decisions: &[Decision]) -> Result<()> {
+    let before: BTreeMap<_, _> = session.knowledge.notes().collect();
+    let mut after = before.clone();
+    for d in decisions {
+        if let Some(text) = &d.text {
+            after.insert(&d.note, text);
+        } else if d.action == NoteAction::Delete {
+            after.remove(d.note.as_path());
+        }
     }
-    if adds_broken_link(session.knowledge, original, text) {
-        return Err(EditError::BrokenLink(note_label(note)).into());
+    let old_targets = targets(&before);
+    let new_targets = targets(&after);
+    let deleting = decisions.iter().any(|d| d.action == NoteAction::Delete);
+    for (path, text) in after {
+        let original = before.get(path).copied().unwrap_or_default();
+        if original == text && !deleting {
+            continue;
+        }
+        let old_links = links(path, original);
+        for link in links(path, text) {
+            if !new_targets.contains(&link)
+                && (old_targets.contains(&link) || !old_links.contains(&link))
+            {
+                return Err(EditError::BrokenLink(String::new()).into());
+            }
+        }
     }
     Ok(())
+}
+
+fn targets(notes: &BTreeMap<&Path, &str>) -> BTreeSet<String> {
+    let mut result = BTreeSet::new();
+    for path in notes.keys() {
+        let stem = path.with_extension("");
+        result.insert(format!("/{}", stem.display()).to_lowercase());
+        if let Some(name) = stem.file_name() {
+            result.insert(name.to_string_lossy().to_lowercase());
+        }
+    }
+    result
+}
+
+fn links(path: &Path, text: &str) -> BTreeSet<String> {
+    use vaultdb_core::links::{extract_links, extract_markdown_links};
+    let mut result = BTreeSet::new();
+    for link in extract_links(text) {
+        let target = link.to_lowercase();
+        let target = target.strip_suffix(".md").unwrap_or(&target);
+        result.insert(if target.contains('/') {
+            format!("/{}", target.trim_start_matches('/'))
+        } else {
+            target.to_owned()
+        });
+    }
+    for (_, url) in extract_markdown_links(text) {
+        let target = url
+            .split(['#', '?'])
+            .next()
+            .unwrap_or_default()
+            .trim_matches(['<', '>'])
+            .replace("%20", " ")
+            .to_lowercase();
+        let Some(target) = target.strip_suffix(".md") else {
+            continue;
+        };
+        if target.contains(':') || target.starts_with("//") {
+            continue;
+        }
+        let mut dest = if target.starts_with('/') {
+            PathBuf::new()
+        } else {
+            path.parent().map(Path::to_owned).unwrap_or_default()
+        };
+        for part in target.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    dest.pop();
+                }
+                name => dest.push(name),
+            }
+        }
+        result.insert(format!("/{}", dest.display()).to_lowercase());
+    }
+    result
 }

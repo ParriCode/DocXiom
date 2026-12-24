@@ -1,6 +1,6 @@
 //! Local review measurements. Records contain counts and commit IDs, never note text or prompts.
 use crate::{
-    agent::{AgentActivity, AgentUsage, Task},
+    agent::{AgentActivity, AgentConfig, AgentUsage, Task},
     analysis::ScanReport,
 };
 use serde::Serialize;
@@ -65,6 +65,11 @@ pub struct ReviewMetrics {
     pub total_ms: u128,
     /// Agent subprocess time when execution succeeded.
     pub agent_ms: Option<u128>,
+    /// Model requested in the settings, absent when the provider chose it.
+    /// Compare it with `activity.model`, which only the provider can confirm.
+    pub configured_model: Option<String>,
+    /// Reasoning effort requested in the settings, absent when the provider chose it.
+    pub configured_effort: Option<String>,
     /// Configured agent deadline in seconds.
     pub timeout_seconds: u64,
     /// Serialized evidence bytes, a subset of the full prompt.
@@ -73,7 +78,7 @@ pub struct ReviewMetrics {
     pub prompt_bytes: Option<usize>,
     /// Unique notes copied into the review workspace.
     pub selected_notes: usize,
-    /// UTF-8 bytes in the selected note copies, separate from the prompt.
+    /// UTF-8 bytes in the selected notes, included in the prompt for edits.
     pub note_bytes: usize,
     /// Sum of candidate counts per source. A note can occur in several sources.
     pub candidate_matches: usize,
@@ -92,7 +97,7 @@ impl ReviewMetrics {
         task: Task,
         report: &ScanReport,
         evidence_bytes: usize,
-        timeout_seconds: u64,
+        settings: &AgentConfig,
     ) -> Self {
         Self {
             schema_version: 2,
@@ -114,7 +119,9 @@ impl ReviewMetrics {
             succeeded: false,
             total_ms: 0,
             agent_ms: None,
-            timeout_seconds,
+            configured_model: settings.model.clone(),
+            configured_effort: settings.effort.clone(),
+            timeout_seconds: settings.timeout,
             evidence_bytes,
             prompt_bytes: None,
             selected_notes: 0,

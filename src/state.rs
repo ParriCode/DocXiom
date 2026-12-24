@@ -117,10 +117,8 @@ impl State {
             let mut entry = entry.clone();
             entry.validate()?;
             entry.repository = git::repository_root(&entry.repository)?;
+            entry.check_branch()?;
             let (root, commit) = (&entry.repository, &entry.last_processed_commit);
-            if !contains(root, commit, &format!("refs/heads/{}", entry.branch))? {
-                return Err(StateError::OutsideBranch.into());
-            }
             match state
                 .sources
                 .iter_mut()
@@ -157,6 +155,15 @@ impl State {
 }
 
 impl Progress {
+    /// Check that the commit still belongs to its branch.
+    pub(crate) fn check_branch(&self) -> Result<()> {
+        let branch = format!("refs/heads/{}", self.branch);
+        if !contains(&self.repository, &self.last_processed_commit, &branch)? {
+            return Err(StateError::OutsideBranch.into());
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> std::result::Result<(), StateError> {
         if !self.repository.is_absolute() {
             return Err(StateError::Invalid(

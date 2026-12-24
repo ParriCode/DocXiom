@@ -37,6 +37,13 @@ pub enum CliError {
     #[solution("Check the selected shell and report the failure with the DocXiom version.")]
     #[details("Clap · completion generation")]
     Completion,
+    /// Without a handler, Ctrl+C could leave the agent running on its own.
+    #[code(7)]
+    #[error("signal handler unavailable")]
+    #[reason("DocXiom could not prepare a safe stop with Ctrl+C. No integration was started.")]
+    #[solution("Use DocXiom integrate for a single cycle.")]
+    #[details("ctrlc · set_handler")]
+    Signal,
 }
 
 impl CliError {

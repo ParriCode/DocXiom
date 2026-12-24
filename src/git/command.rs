@@ -24,8 +24,11 @@ pub(super) fn invoke(path: &Path, args: &[&str]) -> Result<Output> {
         return Err(Operation::Directory(dir.into_os_string())
             .failed(std::io::ErrorKind::NotADirectory.into()));
     }
-    Command::new("git")
-        .env("LC_ALL", "C")
+    let mut git = Command::new("git");
+    // Ctrl+C reaches the terminal's whole group and could cut a commit in half.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut git, 0);
+    git.env("LC_ALL", "C")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")

@@ -64,12 +64,14 @@ pub(super) fn source_report(
         .collect();
     // Stable sorting keeps path order between equal scores.
     documents.sort_by_key(|d| std::cmp::Reverse(d.weight));
-    let omitted_documents = documents.len().saturating_sub(MAX_DOCUMENTS);
-    documents.truncate(MAX_DOCUMENTS);
     let mut changes = source.changes;
-    let omitted_lines = match detail {
-        Detail::Summary => trim_changes(&mut changes),
-        Detail::Complete => 0,
+    let (omitted_documents, omitted_lines) = match detail {
+        Detail::Summary => {
+            let omitted = documents.len().saturating_sub(MAX_DOCUMENTS);
+            documents.truncate(MAX_DOCUMENTS);
+            (omitted, trim_changes(&mut changes))
+        }
+        Detail::Complete => (0, 0),
     };
     AnalysisReport {
         repository: source.repository,

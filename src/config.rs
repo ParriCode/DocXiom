@@ -13,8 +13,8 @@
 
 use crate::{
     Result,
-    agent::AgentConfig,
-    error::{ConfigError, Operation},
+    agent::{AgentConfig, EFFORT_RULE, MODEL_RULE, is_effort, is_model_name},
+    error::{AgentError, ConfigError, Operation},
     git::repository_root,
     storage::{replace_file, toml_line},
 };
@@ -36,6 +36,10 @@ pub enum AgentOption {
     Script(PathBuf),
     /// Policy file, or `default` for the bundled policy.
     Instructions(PathBuf),
+    /// Provider model, or `default` to let the provider choose.
+    Model(String),
+    /// Reasoning effort, or `default` to let the provider choose.
+    Effort(String),
     /// Maximum execution time in seconds.
     Timeout(u64),
 }
@@ -188,7 +192,7 @@ impl DocxiomConfig {
     /// restores the bundled policy without touching the previous file.
     ///
     /// # Errors
-    /// Rejects invalid files and timeouts that TOML cannot represent or that are zero.
+    /// Rejects invalid files, malformed model or effort names and timeouts that TOML cannot represent or that are zero.
     /// A failed save restores the previous agent settings.
     pub fn set_agent_option(&mut self, option: AgentOption) -> Result<()> {
         let mut agent = self.agent.clone().unwrap_or_default();
@@ -200,6 +204,12 @@ impl DocxiomConfig {
             AgentOption::Instructions(path) => {
                 agent.instructions = AgentConfig::policy_path(&path)?
             }
+            AgentOption::Model(name) if name == "default" => agent.model = None,
+            AgentOption::Model(name) if is_model_name(&name) => agent.model = Some(name),
+            AgentOption::Model(_) => return Err(ConfigError::InvalidOption(MODEL_RULE).into()),
+            AgentOption::Effort(level) if level == "default" => agent.effort = None,
+            AgentOption::Effort(level) if is_effort(&level) => agent.effort = Some(level),
+            AgentOption::Effort(_) => return Err(ConfigError::InvalidOption(EFFORT_RULE).into()),
             AgentOption::Timeout(seconds) if (1..=i64::MAX as u64).contains(&seconds) => {
                 agent.timeout = seconds
             }
@@ -211,6 +221,26 @@ impl DocxiomConfig {
             }
         }
         self.update_and_save(|config| config.agent = Some(agent))
+    }
+
+    /// Return the agent settings if a script has been selected.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::MissingScript`] otherwise.
+    pub fn agent_settings(&self) -> Result<&AgentConfig> {
+        self.agent
+            .as_ref()
+            .filter(|a| !a.script.as_os_str().is_empty())
+            .ok_or(AgentError::MissingScript.into())
+    }
+
+    /// Return the directory of the DocXiom worktree, beside the configuration file.
+    pub fn worktree_path(&self) -> PathBuf {
+        self.config_path.with_file_name("worktree")
+    }
+
+    pub(crate) fn lock_path(&self) -> PathBuf {
+        self.config_path.with_file_name("integrate.lock")
     }
 
     /// Return the directory for review measurements, beside the configuration file.

@@ -3,7 +3,7 @@
 
 use crate::{
     Result,
-    error::{AgentError, ConfigError, Operation, with_context},
+    error::{AgentError, ConfigError, Operation},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,6 +21,12 @@ pub struct AgentConfig {
     /// Trusted policy path or the reserved value `default` for the bundled policy.
     #[serde(default = "default_policy")]
     pub instructions: PathBuf,
+    /// Provider model passed to the script. Absent lets the provider choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort passed to the script. Absent lets the provider choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Maximum execution time in seconds, defaulting to 300.
     #[serde(default = "default_timeout")]
     pub timeout: u64,
@@ -39,6 +45,8 @@ impl Default for AgentConfig {
         Self {
             script: PathBuf::new(),
             instructions: default_policy(),
+            model: None,
+            effort: None,
             timeout: default_timeout(),
         }
     }
@@ -55,11 +63,17 @@ impl AgentConfig {
                 "[agent] requires non-empty instructions and a positive timeout in seconds",
             ));
         }
+        if self.model.as_deref().is_some_and(|m| !is_model_name(m)) {
+            return Err(ConfigError::Invalid(MODEL_RULE));
+        }
+        if self.effort.as_deref().is_some_and(|e| !is_effort(e)) {
+            return Err(ConfigError::Invalid(EFFORT_RULE));
+        }
         Ok(())
     }
 
     pub(crate) fn script_path(path: &Path) -> Result<PathBuf> {
-        let path = regular_file(path).map_err(|e| with_context(e, "invalid agent script"))?;
+        let path = regular_file(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -75,9 +89,26 @@ impl AgentConfig {
     }
 }
 
+pub(crate) const MODEL_RULE: &str = "agent model requires up to 80 letters, digits or . _ - / : characters, starting with a letter or digit";
+
+/// Accept only names that are safe to print and cannot be read as a script option.
+pub(crate) fn is_model_name(name: &str) -> bool {
+    name.len() <= 80
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/:".contains(c))
+}
+
+pub(crate) const EFFORT_RULE: &str = "agent effort requires up to 20 lowercase letters";
+
+/// Levels differ between providers, so check only that the word is safe to pass on.
+pub(crate) fn is_effort(level: &str) -> bool {
+    (1..=20).contains(&level.len()) && level.bytes().all(|b| b.is_ascii_lowercase())
+}
+
 fn read_policy(path: &Path) -> Result<(PathBuf, String)> {
-    let path =
-        regular_file(path).map_err(|e| with_context(e, "cannot locate agent instructions"))?;
+    let path = regular_file(path)?;
     let text = std::fs::read_to_string(&path).map_err(|e| Operation::Instructions.failed(e))?;
     if text.trim().is_empty() {
         return Err(AgentError::EmptyInstructions.into());
@@ -85,18 +116,18 @@ fn read_policy(path: &Path) -> Result<(PathBuf, String)> {
     Ok((path, text))
 }
 
-/// What the agent may do with the note copies in its workspace.
+/// How the agent receives notes and returns its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Task {
     /// Read the copies and return a text review.
     Review,
-    /// Edit the copies in place and write `decisions.json`.
+    /// Return structured proposals for inline Markdown notes.
     Edit,
 }
 
 impl Task {
-    /// Value of `DOCXIOM_TASK`, which adapters use to choose write access.
+    /// Value of `DOCXIOM_TASK`, which adapters use to select the response format.
     fn name(self) -> &'static str {
         match self {
             Self::Review => "review",
@@ -122,11 +153,14 @@ impl Task {
                  The selection may be incomplete."
             }
             Self::Edit => {
-                "Edit the numbered Markdown copies in place where needed. This is the only permitted \
-                 write besides decisions.json. The workspace index.toon maps the copies to original \
-                 note paths. Then write decisions.json with one entry for every copy, for example \
-                 {\"note-1.md\":{\"changed\":true,\"reason\":\"The port is now 9090\"}}. \
-                 Set changed to false when the copy stays identical, and always give a short reason."
+                r#"Use no tools or files. Read the TOON changes and inline Markdown notes.
+Return only JSON {"changes":[{"note":"note-1.md","action":"keep","review":false,"reason":"Still accurate"}]}.
+Include each supplied note ID exactly once with a short reason. Set review=true for unresolved questions even after partial edits.
+For action edit add "edits":[{"find":"exact unique original text","replace":"new text"}] with non-overlapping replacements.
+For action rewrite add "content" with the complete new Markdown.
+For create use a new relative .md path in "note" and full Markdown in "content". Avoid duplicate topics and titles using the path inventory.
+For delete use only a supplied note ID and set review=true. Repair inbound links in the same proposal or keep the note for review.
+Omit unused fields. If there are no IDs, propose creations only when justified, otherwise return {"changes":[]}."#
             }
         }
     }
@@ -217,12 +251,7 @@ fn read_response(output: String) -> (String, Option<AgentUsage>, AgentActivity) 
                 .ok()
                 .filter(|u| u.cached_input_tokens.is_none_or(|n| n <= u.input_tokens));
             let mut activity = response.activity;
-            activity.model = activity.model.filter(|m| {
-                !m.is_empty()
-                    && m.len() <= 80
-                    && m.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
-            });
+            activity.model = activity.model.filter(|m| is_model_name(m));
             (response.review, usage, activity)
         }
         _ => (output, None, AgentActivity::default()),
@@ -240,7 +269,8 @@ pub use crate::error::AgentFailure;
 /// Run a trusted script directly in the supplied workspace on Unix.
 ///
 /// Send the bundled or custom UTF-8 policy, task instructions and untrusted
-/// TOON to stdin. `DOCXIOM_TASK` contains `review` or `edit`. The script runs in the absolute `DOCXIOM_WORKSPACE` directory
+/// TOON to stdin. `DOCXIOM_TASK` contains `review` or `edit`. `DOCXIOM_MODEL`
+/// and `DOCXIOM_EFFORT` contain those settings and are unset without them. The script runs in the absolute `DOCXIOM_WORKSPACE` directory
 /// with the caller's environment and permissions. The caller must review any edits even on failure.
 /// JSON adapters may return a versioned review/usage envelope. Missing or invalid
 /// usage emits a warning and leaves the review available. Raw text adapters are supported.
@@ -301,7 +331,18 @@ mod unix {
             return Err(AgentError::Workspace.into());
         }
         let start = Instant::now();
-        let mut child = Command::new(script)
+        let mut command = Command::new(script);
+        // An inherited value would contradict the settings and the saved metrics.
+        for (name, value) in [
+            ("DOCXIOM_MODEL", &config.model),
+            ("DOCXIOM_EFFORT", &config.effort),
+        ] {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        let mut child = command
             .current_dir(&root)
             .env("DOCXIOM_WORKSPACE", &root)
             .env("DOCXIOM_TASK", task.name())

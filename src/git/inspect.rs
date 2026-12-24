@@ -54,6 +54,17 @@ pub fn current_branch(path: &Path) -> crate::Result<Option<String>> {
     Ok((!branch.is_empty()).then_some(branch))
 }
 
+/// Check whether two directories are worktrees of the same repository.
+pub(crate) fn same_repository(a: &Path, b: &Path) -> crate::Result<bool> {
+    let shared = |path| {
+        git_text(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+    };
+    Ok(fs::canonicalize(shared(a)?)? == fs::canonicalize(shared(b)?)?)
+}
+
 /// Return the full HEAD commit ID, or `None` before the first commit.
 ///
 /// # Errors

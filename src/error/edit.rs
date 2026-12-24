@@ -12,36 +12,33 @@ pub enum EditError {
     /// Editing needs the whole change. A shortened one could hide the relevant line.
     #[code(1)]
     #[details("Edit · evidence size · {0} bytes")]
-    #[reason("The change is too large to send to the agent in full. No agent was started.")]
-    #[solution("Process fewer commits at a time.")]
+    #[reason(
+        "The changes and note path inventory exceed the agent input limit. No agent was started."
+    )]
+    #[solution(
+        "Process fewer commits at a time. If the note inventory alone exceeds 256 KiB, use a smaller documentation repository."
+    )]
     #[error("evidence exceeds the edit limit: {0} bytes")]
     TooLarge(usize),
-    /// `decisions.json` is missing, malformed or does not cover exactly the supplied copies.
+    /// Missing, malformed or incomplete JSON response.
     #[code(2)]
-    #[details("Edit · decisions.json")]
+    #[details("Edit · JSON response")]
     #[reason(
-        "The agent did not explain its decision for every note. The proposal was discarded and your notes are unchanged."
+        "The agent returned invalid or incomplete decisions. The proposal was discarded and your notes are unchanged."
     )]
-    #[solution("Retry, or check that the script lets the agent write decisions.json.")]
+    #[solution("Check that the script returns JSON with one explained decision per supplied note.")]
     #[error("invalid or incomplete decisions")]
     Decisions,
-    /// The agent created, deleted or replaced workspace files.
-    #[code(3)]
-    #[details("Edit · workspace files")]
-    #[reason(
-        "The agent created, deleted or replaced files instead of editing the notes. The proposal was discarded and your notes are unchanged."
-    )]
-    #[solution("Check the agent instructions before retrying.")]
-    #[error("unexpected workspace files")]
-    Files,
-    /// The declared decision does not match the file contents.
+    /// The proposed text cannot be applied to the original.
     #[code(4)]
     #[details("Edit · decision check")]
     #[reason(
-        "The agent's decision does not match its edits.{0} The proposal was discarded and your notes are unchanged."
+        "The proposed change cannot be applied unambiguously.{0} The proposal was discarded and your notes are unchanged."
     )]
-    #[solution("Retry. If it happens again, check the agent instructions.")]
-    #[error("decision does not match the edit")]
+    #[solution(
+        "Request distinct, unique matches in the original note or a complete nonempty rewrite."
+    )]
+    #[error("invalid edit")]
     Mismatch(String),
     /// The YAML header was removed or can no longer be parsed.
     #[code(5)]
@@ -52,22 +49,24 @@ pub enum EditError {
     #[solution("Retry. If it happens again, check the agent instructions.")]
     #[error("edited note has invalid frontmatter")]
     Frontmatter(String),
+    /// An agent-supplied path conflicts with the vault layout.
+    #[code(8)]
+    #[details("Edit · creation path")]
+    #[reason(
+        "A proposed note path is unsafe or conflicts with another file. No proposal was published."
+    )]
+    #[solution(
+        "Choose a new relative .md path with a unique title, outside ignored or hidden folders and symlinks."
+    )]
+    #[error("invalid new note path")]
+    Path,
     /// A new link points to a note that does not exist.
     #[code(6)]
     #[details("Edit · link check")]
     #[reason(
-        "An edit added a link to a missing note.{0} The proposal was discarded and your notes are unchanged."
+        "A proposed change would break a note link.{0} The proposal was discarded and your notes are unchanged."
     )]
-    #[solution("Retry. If it happens again, check the agent instructions.")]
+    #[solution("Update incoming links in the same proposal or keep the linked note.")]
     #[error("edited note has a broken link")]
     BrokenLink(String),
-    /// An edited copy is no longer UTF-8 text.
-    #[code(7)]
-    #[details("Edit · text encoding")]
-    #[reason(
-        "An edited note is not valid UTF-8.{0} The proposal was discarded and your notes are unchanged."
-    )]
-    #[solution("Retry. If it happens again, check the agent script.")]
-    #[error("edited note is not UTF-8")]
-    Encoding(String),
 }

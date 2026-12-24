@@ -110,4 +110,13 @@ pub enum GitError {
     #[solution("Select an existing local branch.")]
     #[error("worktree branch does not exist (git show-ref exited with status 1)")]
     MissingBranch,
+    /// The checkout exists, but DocXiom could not record its ownership.
+    #[code(8)]
+    #[details("Git · register_worktree")]
+    #[reason("The working tree was created, but DocXiom could not finish preparing it.")]
+    #[solution(
+        "Check it with git worktree list and remove it with git worktree remove before retrying."
+    )]
+    #[error("worktree created but registration failed")]
+    Unregistered(#[source] Box<super::DocXiomError>),
 }

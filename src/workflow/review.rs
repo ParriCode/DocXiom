@@ -22,11 +22,11 @@ pub struct Review {
 /// # Errors
 /// Propagates scan, workspace, serialization and agent failures.
 pub fn review(config: &DocxiomConfig, since: Option<&str>) -> Result<Option<Review>> {
-    let result = session::run(config, since, Task::Review, |session| {
+    let (_, result) = session::run(config, since, Task::Review, |session| {
         if session.output.trim().is_empty() {
             return Err(AgentError::EmptyReview.into());
         }
         Ok(session.output)
     })?;
-    Ok(result.map(|(text, _, metrics)| Review { text, metrics }))
+    Ok(result.map(|(text, metrics)| Review { text, metrics }))
 }

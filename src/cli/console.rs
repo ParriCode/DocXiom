@@ -3,7 +3,7 @@ use crate::{
     analysis::{BaseOrigin, ScanReport},
     config::DocxiomConfig,
     state::State,
-    workflow::Review,
+    workflow::{Integration, NoteAction, Review},
 };
 use std::{
     env,
@@ -195,6 +195,49 @@ pub fn review(review: Option<&Review>) -> String {
     format!("{}\n\n{}", heading("Agent review"), lines.join("\n"))
 }
 
+/// Render the decision for every note, its cost and the next step.
+pub fn integration(result: &Integration) -> String {
+    let proposal = &result.proposal;
+    let mut rows = vec![heading("Integration")];
+    for decision in &proposal.decisions {
+        let (mark, code) = match decision.action {
+            NoteAction::Create => ("created  ", "32"),
+            NoteAction::Delete => ("deleted  ", "31"),
+            NoteAction::Update => ("updated  ", "32"),
+            NoteAction::Keep => ("unchanged", "2"),
+        };
+        rows.push(format!(
+            "\n  {}  {}\n             {}",
+            paint(code, mark),
+            paint("1", &safe(&decision.note.display().to_string())),
+            safe(&decision.reason)
+        ));
+    }
+    if proposal.metrics.is_none() {
+        rows.push("\n  No notes needed the agent.".into());
+    }
+    if let Some(usage) = proposal.metrics.as_ref().and_then(|m| m.usage.as_ref()) {
+        rows.push(format!("\n{}", agent_usage(usage)));
+    }
+    rows.push(match &result.commit {
+        Some(commit) => format!(
+            "\nCommitted {commit:.10} on integrate. Your branch is unchanged.\nIn the knowledge base, review with git diff HEAD...integrate and accept with git merge integrate."
+        ),
+        None => "\nNo documentation changes were needed. Progress saved.".into(),
+    });
+    if proposal.decisions.iter().any(|d| d.review) {
+        rows.push("\nNeeds review".into());
+        for d in proposal.decisions.iter().filter(|d| d.review) {
+            rows.push(format!(
+                "  {} — {}",
+                safe(&d.note.display().to_string()),
+                safe(&d.reason)
+            ));
+        }
+    }
+    rows.join("\n")
+}
+
 /// Render provider-reported token counts before the review in both terminals and pipes.
 fn agent_usage(usage: &crate::agent::AgentUsage) -> String {
     let cached = usage
@@ -219,7 +262,11 @@ fn review_metrics(metrics: &crate::metrics::ReviewMetrics) -> String {
         .activity
         .tool_calls
         .map_or_else(|| "Unavailable".into(), |n| n.to_string());
-    let model = metrics.activity.model.as_deref().unwrap_or("Unavailable");
+    let model = match (&metrics.activity.model, &metrics.configured_model) {
+        (Some(reported), _) => reported.clone(),
+        (None, Some(requested)) => format!("{requested} (requested)"),
+        (None, None) => "Unavailable".into(),
+    };
     format!(
         "| Measurement | Value |\n| --- | ---: |\n| Model | {model} |\n| Prompt bytes | {prompt} |\n| TOON bytes (included above) | {} |\n| Selected note bytes (separate) | {} |\n| Selected notes | {} |\n| Candidate matches across sources | {} |\n| Tool executions | {tools} |\n| Total milliseconds | {} |",
         metrics.evidence_bytes,

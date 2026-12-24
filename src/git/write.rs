@@ -7,7 +7,7 @@ use super::{
     diff::{ancestor, commit_id, paths},
     repository_root, repository_status,
 };
-use crate::error::{with_context, with_secondary};
+use crate::error::with_secondary;
 use crate::{
     Result,
     error::{DocXiomError, GitError},
@@ -83,51 +83,30 @@ pub fn create_worktree(repository: &Path, destination: &Path, branch: &str) -> R
     execute_git(
         repository,
         &["worktree", "add", "--no-guess-remote", "--", name, branch],
-    )
-    .map_err(|e| worktree_error(e, &dest, "worktree checkout failed"))?;
-    register_worktree(&dest, branch)
-        .map_err(|e| worktree_error(e, &dest, "worktree created but registration failed"))
-}
-
-fn worktree_error(error: DocXiomError, dest: &Path, stage: &str) -> DocXiomError {
-    let label = dest.file_name().unwrap_or(dest.as_os_str());
-    with_context(
-        error,
-        format!(
-            "{stage} for {label:?}. Inspect the destination and git worktree list before retrying"
-        ),
-    )
+    )?;
+    register_worktree(&dest, branch).map_err(|e| GitError::Unregistered(Box::new(e)).into())
 }
 
 fn register_worktree(dest: &Path, branch: &str) -> Result<PathBuf> {
-    let root = dest
-        .canonicalize()
-        .map_err(|e| with_context(e, "cannot resolve new worktree"))?;
+    let root = dest.canonicalize()?;
     if current_branch(&root)?.as_deref() != Some(branch) {
         return Err(invalid("unexpected worktree branch"));
     }
-    let marker = marker(&root).map_err(|e| with_context(e, "cannot locate agent marker"))?;
-    fs::write(marker, branch).map_err(|e| with_context(e, "cannot write agent marker"))?;
+    let marker = marker(&root)?;
+    fs::write(marker, branch)?;
     Ok(root)
 }
 
-fn agent_root(path: &Path) -> Result<PathBuf> {
+/// Resolve a linked worktree created by DocXiom and still on its assigned branch.
+pub(crate) fn agent_root(path: &Path) -> Result<PathBuf> {
     let root = repository_root(path)?;
-    if root != path.canonicalize()?
-        || !root
-            .join(".git")
-            .symlink_metadata()
-            .map_err(|e| with_context(e, "cannot inspect worktree metadata"))?
-            .is_file()
-    {
+    if root != path.canonicalize()? || !root.join(".git").symlink_metadata()?.is_file() {
         return Err(invalid("expected a linked agent worktree root"));
     }
     let branch =
         current_branch(&root)?.ok_or_else(|| invalid("agent worktree has detached HEAD"))?;
     if !(branch == "docs-update" || branch.starts_with("fix/"))
-        || fs::read_to_string(marker(&root)?)
-            .map_err(|e| with_context(e, "cannot read agent marker"))?
-            != branch
+        || fs::read_to_string(marker(&root)?)? != branch
     {
         return Err(invalid(
             "expected a DocXiom worktree on its assigned docs-update or fix branch",
@@ -163,7 +142,7 @@ fn file_name<'a>(root: &Path, file: &'a Path, staged: &[PathBuf]) -> Result<Opti
                 return Err(invalid("expected a tracked file deletion"));
             }
         }
-        Err(e) => return Err(with_context(e, "cannot inspect selected file")),
+        Err(e) => return Err(e.into()),
         Ok(_) => {
             return Err(invalid(
                 "directories, symlinks and external paths are not allowed",
@@ -238,6 +217,74 @@ pub fn commit_changes(worktree: &Path, files: &[PathBuf], message: &str) -> Resu
     commit_id(&root, "HEAD").map(Some)
 }
 
+/// Compute a merge without changing files. Returns conflicting paths, or `None` if it is clean.
+fn merge_conflicts(root: &Path, ours: &str, theirs: &str) -> Result<Option<Vec<PathBuf>>> {
+    let out = invoke(
+        root,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            ours,
+            theirs,
+        ],
+    )?;
+    match out.status.code() {
+        Some(0) => Ok(None),
+        Some(1) => {
+            let mut entries = out.stdout.splitn(2, |b| *b == 0);
+            entries.next();
+            let files = entries
+                .next()
+                .ok_or_else(|| invalid("missing conflict paths"))?;
+            Ok(Some(paths(files)?))
+        }
+        _ => Err(git_failure(root, "merge-tree", &out)),
+    }
+}
+
+/// Merge a commit into the branch of a clean agent worktree.
+/// Returns false without changing anything when the merge would conflict.
+pub(crate) fn merge_into_worktree(worktree: &Path, commit: &str) -> Result<bool> {
+    let root = agent_root(worktree)?;
+    if repository_status(&root)? != RepositoryStatus::Clean {
+        return Err(invalid("agent worktree must be clean"));
+    }
+    let id = commit_id(&root, commit)?;
+    if ancestor(&root, &id, "HEAD")? {
+        return Ok(true);
+    }
+    if !ancestor(&root, "HEAD", &id)? && merge_conflicts(&root, "HEAD", &id)?.is_some() {
+        return Ok(false);
+    }
+    // Explicit options override merge settings in the user's Git configuration.
+    let message = "docs: combine notes with pending updates";
+    execute_git(
+        &root,
+        &[
+            "merge",
+            "--ff",
+            "--commit",
+            "--no-squash",
+            "-q",
+            "-m",
+            message,
+            &id,
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Check every worktree of the repository, since moving a checked-out branch is unsafe.
+pub(crate) fn is_integrate_checked_out(path: &Path) -> Result<bool> {
+    let worktrees = execute_git(path, &["worktree", "list", "--porcelain", "-z"])?;
+    Ok(worktrees
+        .split(|b| *b == 0)
+        .any(|line| line == b"branch refs/heads/integrate"))
+}
+
 /// Publish a validated candidate by fast-forwarding `integrate` with an
 /// expected-old-ID guard. Supply full IDs for the agent HEAD and integration
 /// tip captured during validation. No checkout or user index is changed.
@@ -264,38 +311,12 @@ pub fn merge_into_integrate(
         return Ok(MergeResult::AlreadyIntegrated);
     }
     if !ancestor(&root, &tip, &candidate)? {
-        let out = invoke(
-            &root,
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--name-only",
-                "--no-messages",
-                "-z",
-                &tip,
-                &candidate,
-            ],
-        )?;
-        return match out.status.code() {
-            Some(0) => Ok(MergeResult::NeedsValidation),
-            Some(1) => {
-                let mut entries = out.stdout.splitn(2, |b| *b == 0);
-                entries.next();
-                let files = paths(
-                    entries
-                        .next()
-                        .ok_or_else(|| invalid("missing conflict paths"))?,
-                )?;
-                Ok(MergeResult::Conflict { files })
-            }
-            _ => Err(git_failure(&root, "merge-tree", &out)),
-        };
+        return Ok(match merge_conflicts(&root, &tip, &candidate)? {
+            None => MergeResult::NeedsValidation,
+            Some(files) => MergeResult::Conflict { files },
+        });
     }
-    let worktrees = execute_git(&root, &["worktree", "list", "--porcelain", "-z"])?;
-    if worktrees
-        .split(|b| *b == 0)
-        .any(|line| line == b"branch refs/heads/integrate")
-    {
+    if is_integrate_checked_out(&root)? {
         return Err(invalid("integrate is checked out in another worktree"));
     }
     if let Err(e) = execute_git(
@@ -309,4 +330,28 @@ pub fn merge_into_integrate(
         };
     }
     Ok(MergeResult::Merged { commit: candidate })
+}
+
+/// Check a proposed creation before writing anything into an ignored directory.
+pub(crate) fn ignored_creation(root: &Path, path: &Path) -> Result<bool> {
+    let name = path
+        .to_str()
+        .ok_or_else(|| invalid("file path must be UTF-8"))?;
+    // check-ignore rejects Git's literal pathspec magic. Prefix the relative path
+    // so it cannot start with pathspec magic or a command option.
+    let out = invoke(
+        root,
+        &[
+            "--no-literal-pathspecs",
+            "check-ignore",
+            "-q",
+            "--",
+            &format!("./{name}"),
+        ],
+    )?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_failure(root, "check-ignore", &out)),
+    }
 }

@@ -4,6 +4,10 @@ mod diff;
 mod inspect;
 mod write;
 pub(crate) use diff::{ancestor, commit_id, markdown_blobs, scan_diff};
+pub(crate) use inspect::same_repository;
+pub(crate) use write::{
+    agent_root, ignored_creation, is_integrate_checked_out, merge_into_worktree,
+};
 pub use write::{commit_changes, create_branch, create_worktree, merge_into_integrate};
 
 /// Outcome of publishing a validated documentation candidate.

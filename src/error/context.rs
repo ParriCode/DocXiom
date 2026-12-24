@@ -1,76 +1,41 @@
 //! Facts added while an error travels through the library.
 
 use super::{DocXiomError, label, os_details};
-use errxiom::{Diagnose, Diagnosis, ErrorCode};
+use errxiom::{Diagnose, Diagnosis};
 use std::{
-    borrow::Cow,
     io::{self, ErrorKind},
     path::PathBuf,
 };
 use thiserror::Error;
 
-/// A typed cause with enough context to choose recovery and explain the failure.
-/// Inspect [`DocXiomError::primary`] and [`DocXiomError::cleanup`] before retrying.
+/// Facts that change the guidance of another error.
+///
+/// The advice is assembled from the cause, so read it only through
+/// [`Diagnose::diagnose`]. Inspect [`DocXiomError::primary`] and
+/// [`DocXiomError::cleanup`] before retrying.
 #[derive(Debug, Error)]
-#[error("{0}")]
-pub struct ErrorContext(#[source] Cause);
-
-// Only Scope contains a validated public label. Stage and Secondary can
-// contain private paths and must stay out of user-facing diagnostics.
-#[derive(Debug, Error)]
-#[error("{0}: {1}")]
-enum Cause {
-    Stage(String, #[source] Box<DocXiomError>),
+pub enum ErrorContext {
+    /// Validated public name of the repository that failed.
+    #[error("{0}: {1}")]
     Scope(String, #[source] Box<DocXiomError>),
+    /// What the OS was asked to do.
+    #[error("{0}: {1}")]
     Operation(Operation, #[source] Box<DocXiomError>),
+    /// Original failure, private stage label and the failure that followed.
     #[error("{0}. {1}: {2}")]
     Secondary(#[source] Box<DocXiomError>, &'static str, Box<DocXiomError>),
 }
 
-impl ErrorContext {
-    fn inner(&self) -> &DocXiomError {
-        match &self.0 {
-            Cause::Stage(_, e)
-            | Cause::Scope(_, e)
-            | Cause::Operation(_, e)
-            | Cause::Secondary(e, ..) => e,
-        }
-    }
-}
-
-// ErrXiom assembles the report on demand. A code lookup never formats text.
 impl Diagnose for ErrorContext {
-    fn code(&self) -> &'static ErrorCode {
-        match &self.0 {
-            Cause::Operation(op, _) => op.code(),
-            _ => self.inner().code(),
-        }
-    }
-
-    fn reason(&self) -> Option<Cow<'static, str>> {
-        self.diagnose().reason
-    }
-
-    fn solution(&self) -> Option<Cow<'static, str>> {
-        self.diagnose().solution
-    }
-
-    fn details(&self) -> Option<String> {
-        self.diagnose().technical?.details.map(String::from)
-    }
-
     fn diagnose(&self) -> Diagnosis {
-        match &self.0 {
-            Cause::Stage(..) => self.inner().diagnose(),
-            Cause::Operation(op, e) => op.guidance(e),
-            Cause::Scope(scope, e) => {
+        match self {
+            Self::Operation(op, e) => op.guidance(e),
+            Self::Scope(scope, e) => {
                 let mut report = e.diagnose();
-                report.reason = report
-                    .reason
-                    .map(|reason| format!("{scope}: {reason}").into());
+                report.reason = report.reason.map(|r| format!("{scope}: {r}").into());
                 report
             }
-            Cause::Secondary(e, _, cleanup) => {
+            Self::Secondary(e, _, cleanup) => {
                 let report = e.diagnose();
                 let reason = report.reason.as_deref().unwrap_or("The operation failed.");
                 let reason = format!(
@@ -187,12 +152,23 @@ pub enum Operation {
     #[reason("The selected state location could not be accessed.")]
     #[solution("Check the directory name and your access permissions.")]
     StateLocation,
+    /// Accessing the integration lock, worktree or an edited note failed.
+    #[code(14)]
+    #[details("Integration · worktree files")]
+    #[error("cannot access integration files")]
+    #[reason(
+        "The files used for the integration could not be accessed. The integrate branch is unchanged."
+    )]
+    #[solution(
+        "Check free space and access to .docxiom, then inspect .docxiom/worktree for partial edits."
+    )]
+    Integration,
 }
 
 impl Operation {
     /// Bind the OS cause to its operation without changing its error kind.
     pub fn failed(self, source: io::Error) -> DocXiomError {
-        ErrorContext(Cause::Operation(self, Box::new(source.into()))).into()
+        ErrorContext::Operation(self, Box::new(source.into())).into()
     }
 
     // Override only the advice that depends on the OS cause.
@@ -251,7 +227,11 @@ impl DocXiomError {
     /// Follow nested causes without losing the outer error.
     pub fn primary(&self) -> &Self {
         match self {
-            Self::Context(context) => context.inner().primary(),
+            Self::Context(
+                ErrorContext::Scope(_, e)
+                | ErrorContext::Operation(_, e)
+                | ErrorContext::Secondary(e, ..),
+            ) => e.primary(),
             other => other,
         }
     }
@@ -259,8 +239,8 @@ impl DocXiomError {
     /// Inspect a secondary failure before deciding whether retrying is safe.
     pub fn cleanup(&self) -> Option<&Self> {
         match self {
-            Self::Context(ErrorContext(Cause::Secondary(_, _, cleanup))) => Some(cleanup),
-            Self::Context(context) => context.inner().cleanup(),
+            Self::Context(ErrorContext::Secondary(_, _, cleanup)) => Some(cleanup),
+            Self::Context(ErrorContext::Scope(_, e) | ErrorContext::Operation(_, e)) => e.cleanup(),
             _ => None,
         }
     }
@@ -273,13 +253,8 @@ impl DocXiomError {
                 label(name).map_or_else(|| "Source".to_owned(), |name| format!("Source {name}"))
             }
         };
-        ErrorContext(Cause::Scope(scope, Box::new(self))).into()
+        ErrorContext::Scope(scope, Box::new(self)).into()
     }
-}
-
-/// Preserve the typed cause while recording the stage for technical inspection.
-pub fn with_context(source: impl Into<DocXiomError>, context: impl Into<String>) -> DocXiomError {
-    ErrorContext(Cause::Stage(context.into(), Box::new(source.into()))).into()
 }
 
 /// Preserve both failures and warn that a retry requires state inspection.
@@ -288,10 +263,5 @@ pub fn with_secondary(
     context: &'static str,
     cleanup: impl Into<DocXiomError>,
 ) -> DocXiomError {
-    ErrorContext(Cause::Secondary(
-        Box::new(source),
-        context,
-        Box::new(cleanup.into()),
-    ))
-    .into()
+    ErrorContext::Secondary(Box::new(source), context, Box::new(cleanup.into())).into()
 }

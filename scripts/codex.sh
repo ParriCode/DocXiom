@@ -9,15 +9,19 @@ command -v jq >/dev/null || {
     echo 'jq is required to collect Codex usage.' >&2
     exit 127
 }
-# Only the edit task may write, and only inside the workspace.
-access=(--sandbox read-only)
+options=(--sandbox read-only)
 if [[ ${DOCXIOM_TASK:-review} == edit ]]; then
-    access=(--sandbox workspace-write
-        -c sandbox_workspace_write.exclude_slash_tmp=true
-        -c sandbox_workspace_write.exclude_tmpdir_env_var=true)
+    options+=(--output-schema "$(dirname "$0")/../resources/edit.schema.json" --disable shell_tool)
+fi
+# User configuration is ignored, so Codex applies its own default to unset values.
+if [[ -n ${DOCXIOM_MODEL:-} ]]; then
+    options+=(--model "$DOCXIOM_MODEL")
+fi
+if [[ -n ${DOCXIOM_EFFORT:-} ]]; then
+    options+=(-c "model_reasoning_effort=$DOCXIOM_EFFORT")
 fi
 codex exec --ephemeral --ignore-user-config --skip-git-repo-check \
-    "${access[@]}" --cd "$DOCXIOM_WORKSPACE" --color never --json - | jq -n '
+    "${options[@]}" --cd "$DOCXIOM_WORKSPACE" --color never --json - | jq -n '
     reduce inputs as $event (
         {docxiom_agent: 1, review: "", usage: null, activity: {model: null, tool_calls: 0, completed_turns: 0, model_calls: null}};
         (if ($event.model | type) == "string" then .activity.model = $event.model else . end) |

@@ -4,7 +4,7 @@
 //! downwards: [`cli`] displays results, [`workflow`] combines modules, and
 //! domain modules rely on [`git`], storage and [`error`].
 //! Configuration changes inspect local Git working trees and persist TOML;
-//! [`git`] also exposes inspection and explicit local writes independently of the CLI preview.
+//! [`git`] also exposes inspection and explicit local writes.
 #![warn(missing_docs)]
 
 pub mod agent;
