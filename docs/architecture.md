@@ -1,24 +1,11 @@
 # DocXiom architecture
 
-How the code is organized and the contracts between its parts. DocXiom is
-experimental, so these contracts can change. See the [README](../README.md) for usage.
-
-## Project layout
-
-| Path | Content |
-| --- | --- |
-| [src/cli/](../src/cli) | Arguments, dispatch, terminal output |
-| [src/workflow/](../src/workflow) | Operations that combine modules: review, edit, integrate, repeat |
-| [src/analysis.rs](../src/analysis.rs), [src/analysis/](../src/analysis) | Finding and ranking notes. See [Analysis](analysis.md) |
-| [src/agent.rs](../src/agent.rs) | Prompt and execution of the external script |
-| [src/git/](../src/git) | Git inspection, diffs and writes |
-| [src/config.rs](../src/config.rs), [src/state.rs](../src/state.rs), [src/storage.rs](../src/storage.rs) | Settings, saved progress and safe file replacement |
-| [src/metrics.rs](../src/metrics.rs) | Measurements of agent calls. See [Metrics](metrics.md) |
-| [src/error/](../src/error) | One file per error domain. See [Error handling](error-handling.md) |
-| [resources/](../resources) | Bundled agent instructions for reviews and edits |
-| [scripts/](../scripts) | Codex adapter and sandbox generator |
-| [sandbox/](../sandbox) | Fictional project and scenarios for quality tests |
-| [tests/](../tests) | Integration tests, one file per area |
+Start at [command dispatch](../src/cli/commands.rs). A local scan runs
+[analysis](analysis.md) directly. Reviews and integrations share an
+[agent session](../src/workflow/session.rs) that builds the prompt, runs the
+adapter, validates the response, cleans up and records [metrics](metrics.md).
+Only [integration](git-integration.md#integration-flow) publishes note changes.
+[Repeated runs](../src/workflow/repeat.rs) reload settings between cycles.
 
 ## Module layers
 
@@ -52,60 +39,55 @@ private input. [Error handling](error-handling.md) has the rules and examples.
 
 ## Saved progress
 
-[state.rs](../src/state.rs) stores one `last_processed_commit` per repository root
-and branch. Git derives the pending range from it.
+[Source loading](../src/analysis/load.rs) pins each source tip and chooses
+the comparison base in this order.
 
-```mermaid
-flowchart TD
-    S[scan] --> E{--since supplied?}
-    E -->|Yes| R[Use that revision]
-    E -->|No| P{Progress for this branch?}
-    P -->|No| F[Use the first parent]
-    P -->|Yes| A{Ancestor of HEAD?}
-    A -->|Yes| L[Use the last processed commit]
-    A -->|No| X[Stop with STATE-004]
-```
+1. `scan --since REV` resolves the same revision expression in each source
+   and bypasses the state file.
+2. On a branch with [saved progress](../src/state.rs), use its last processed
+   commit. Stop with `STATE-004` if it is outside the current history.
+3. Otherwise use the first parent, or the empty tree for a root commit.
+   A detached source supports scans only.
 
-- The file is `state.toml` beside the configuration, or the path in its `state`
-  setting. Loading never writes. A missing or empty file means no progress.
-- A detached HEAD uses the first parent. `--since` skips the file entirely.
-- `State::advance` is the only writer and `integrate` its only caller. It checks
-  that each commit belongs to its branch and descends from the saved one, then
-  replaces the file once for all sources. A failure keeps the previous progress.
+Use `state show` to inspect the file and commits. `state path PATH` selects
+another file without copying history. `state path default` restores
+`.docxiom/state.toml`. A missing or empty file starts a fresh comparison.
+[State tests](../tests/state.rs) cover branch switches and rewritten history.
 
 ## External agent
 
-`scan --agent` and `integrate` run the configured script through
-[agent::execute](../src/agent.rs). It does not start when nothing changed.
+Use `agent show` to inspect the [configured adapter](../src/agent.rs).
+The following commands take one argument each.
 
-For reviews, the temporary workspace contains numbered Markdown copies and
-`index.toon`, which maps them to original paths. For edits, the prompt includes
-the complete related notes inline and an inventory of committed Markdown paths.
-Even without a match, source changes can warrant new notes. The agent returns JSON without using tools.
+| Command | Argument |
+| --- | --- |
+| `agent script` | Trusted executable. Scripts inherit your permissions and environment. |
+| `agent instructions` | UTF-8 policy file for both tasks, or `default` for the bundled [review](../resources/AGENTS.md) and [edit](../resources/EDIT.md) policies |
+| `agent model`, `agent effort` | Provider-supported value or `default` to omit the setting |
+| `agent timeout` | Positive whole seconds. A timeout stops the process group. Detached children may survive. |
 
-Scripts inherit the user's permissions and environment. The working directory
-alone provides no isolation. The [Codex adapter](../scripts/codex.sh) uses
-read-only mode for both tasks and disables the shell for edits.
+The [Codex adapter](../scripts/codex.sh) ignores personal Codex configuration,
+uses read-only mode for both tasks and disables the shell for edits.
+A custom script must enforce its own restrictions.
 
 ### Script contract
 
-| Item | Meaning |
-| --- | --- |
-| stdin | Complete prompt: policy, task instructions, then evidence marked as untrusted. Forward it unchanged. |
-| `DOCXIOM_WORKSPACE` | Absolute working directory |
-| `DOCXIOM_TASK` | `review` or `edit`. Both return results on stdout. |
-| `DOCXIOM_MODEL`, `DOCXIOM_EFFORT` | Configured values, unset without them. Pass them to the provider. |
-| stdout | UTF-8 up to 4 MiB, as review text or edit JSON, optionally wrapped in the envelope below |
-| Exit code | 0 on success. DocXiom never prints stderr from a failed script. |
+Forward stdin unchanged. It contains the policy, task instructions and
+untrusted repository evidence. The script starts in `DOCXIOM_WORKSPACE`.
+`DOCXIOM_MODEL` and `DOCXIOM_EFFORT` are unset unless explicitly requested.
 
-For edits, encode the JSON response as the envelope’s `review` string. Counts are nonnegative, cached input is optional
-and cannot exceed the total. Missing or invalid usage only causes a warning.
+| `DOCXIOM_TASK` | Input alongside TOON changes | Expected result |
+| --- | --- | --- |
+| `review` | Numbered Markdown copies in the workspace. `index.toon` maps IDs to paths. | Nonempty review text |
+| `edit` | All committed Markdown paths, then matched notes inline with IDs and byte counts | [JSON proposal](#documentation-edits) |
+
+Exit with zero and write up to 4 MiB of UTF-8 to stdout. Return the result
+directly or encode it as the `review` string in this envelope. For edits
+the string itself contains JSON. Missing or invalid usage produces a warning.
 
 ```json
-{"docxiom_agent": 1, "review": "...", "usage": {"input_tokens": 1200, "output_tokens": 80, "cached_input_tokens": 400}}
+{"docxiom_agent":1,"review":"No corrections needed.","usage":{"input_tokens":1200,"cached_input_tokens":400,"output_tokens":80}}
 ```
-
-Keep subprocesses in the script's process group so the timeout can stop them.
 
 ## Documentation edits
 
@@ -122,9 +104,9 @@ Use `edit` with an array of `edits` containing exact `find` and `replace` string
 or `rewrite` with the full Markdown in `content`. Use `delete` with a supplied ID
 only when the whole note is obsolete. DocXiom flags every deletion for review.
 For `create`, supply a fresh relative Markdown path in `note` and full `content`.
-A new title must be unique across folders, ignoring case. Hidden paths,
+The new file name without its extension must be unique across folders, ignoring case. Hidden paths,
 `AGENTS.md`, symlinks and Git-ignored destinations are blocked. For example,
-a scan with no matching notes can return
+an agent with no matching notes can return
 
 ```json
 {"changes":[{"action":"create","note":"API/Webhooks.md","content":"# Webhooks\n","review":false,"reason":"New public endpoint"}]}
@@ -140,30 +122,11 @@ the batch. An empty `changes` list is valid only without supplied note IDs.
 | TOON fits in 256 KiB before notes are appended, or the agent never starts | `EDIT-001` |
 | Valid JSON with one explained decision per note | `EDIT-002` |
 | Matches are unique and disjoint in the original. Edited text differs, contains no NUL and is nonblank | `EDIT-004` |
-| YAML frontmatter remains present and valid | `EDIT-005` |
+| YAML parses and a previously nonempty header still has fields | `EDIT-005` |
 | No newly broken note links | `EDIT-006` |
 | Safe creation path and unique title | `EDIT-008` |
 
-These checks find structural damage, not false statements. A person must review
-the diff before merging. Rejected attempts still record their token usage.
+Check factual claims in the diff. A commit alone does not establish deployment.
 
-## Integration
-
-[workflow::integrate](../src/workflow/integrate.rs) publishes the accepted edits.
-The [Git guide](git-integration.md#integration-flow) has the steps, branches and
-stop codes. These decisions explain its design:
-
-- **Progress is saved last.** A failure in between repeats an analysis but never
-  skips a change.
-- **There is no second scan.** A scan compares source commits, so it would report
-  the same changes after a correct edit.
-- **Nothing is omitted.** The agent receives every related note and changed line.
-  The limits of `scan` only shorten what people and reviews see.
-- **Cycles never overlap.** `run` calls `integrate` through
-  [workflow::repeat](../src/workflow/repeat.rs) and ends at the first failure.
-  Git and the agent have their own process groups, so Ctrl+C does not reach them.
-
-## Backlog
-
-- [ ] Compare token usage with an agent that has direct access to the vault.
-- [ ] Support `add <PATH>...`, saving only if every path is valid.
+See the [proposal checks](../src/workflow/edit.rs), [worktree checks](../src/workflow/integrate.rs)
+and [rejection tests](../tests/editing.rs).

@@ -1,65 +1,46 @@
-# Metrics
+# Read agent metrics
 
-For each agent call, DocXiom tries to save a JSON record in
-`.docxiom/metrics/`, including failed and rejected attempts. Plain scans and runs
-that do not start the agent save nothing. `scan --agent` also prints a summary table
-before the review. A failed metrics write produces a warning and preserves the result.
-
-## Measurements
-
-| Field | Meaning and use |
-| --- | --- |
-| `schema_version`, `docxiom_version` | Identify the measurement format and application version. |
-| `task` | `review` or `edit`. Compare tokens only between records with the same task. |
-| `knowledge_commit`, `sources` | Pin the documentation and source comparisons for repeatable cases. Source order follows configuration. |
-| `recorded_unix_ms` | Time the record was created, after analysis and before agent execution. |
-| `evidence_bytes` | UTF-8 bytes of TOON, included in the prompt. |
-| `prompt_bytes` | Exact stdin prompt size including policy and evidence, available after successful execution. Bytes are not tokens. |
-| `note_bytes`, `selected_notes` | Size and count of unique notes. Only edits include these bytes in `prompt_bytes`. Reviews provide files the agent can read. |
-| `candidate_matches` | Candidate count summed across sources, including omitted candidates. A note matched by two sources counts twice. |
-| `usage.input_tokens` | Cumulative input reported by the provider, including cached input and repeated context. |
-| `usage.cached_input_tokens` | Cached subset of input. Subtract it from input for uncached tokens. Unknown cache usage stays null. |
-| `usage.output_tokens` | Generated tokens reported by the provider. |
-| `activity.tool_calls` | Completed command, MCP, search and file-change events reported by the Codex adapter. Not a count of internal model requests. |
-| `activity.completed_turns` | Completed agent turns. One turn can contain several model requests. |
-| `activity.model_calls` | Actual model requests when observable. The current Codex adapter leaves this null. |
-| `activity.model` | Model identifier only when an event explicitly reports it. Otherwise null. |
-| `configured_model` | Model requested with `agent model`. Null when the provider chose it. The request does not prove which model answered. |
-| `configured_effort` | Reasoning effort requested with `agent effort`. Null when the provider chose it. |
-| `agent_ms` | Subprocess and pipe exchange duration on successful execution. Failed attempts leave this null. |
-| `total_ms` | Analysis, workspace preparation, execution and explicit cleanup time, measured with a monotonic clock. Excludes metrics persistence and final presentation. |
-| `timeout_seconds` | Configured deadline for reproducible comparisons. |
-| `succeeded` | Whether the review returned text, or the edits passed every check, and workspace cleanup succeeded. |
-
-Unknown data is `null`, never an invented zero. A missing or invalid usage block
-warns without losing the review. Legacy plain-text adapters have no activity data.
-The current adapter does not guarantee a model identity is present in its events.
-
-## Compare quality and cost
-
-A record cannot tell whether a result is right. `selection_evaluation` and
-`review_evaluation` stay null until a person fills them in a copy of the record.
-`Evaluation` then computes precision, TP / (TP + FP), and recall, TP / (TP + FN).
-
-The [sandbox](../sandbox/README.md) measures note selection for free and edits with
-a real agent. To compare two runs fairly:
-
-- Keep the same commits, instructions, tools and expected results. Records do not
-  identify the instructions or tools.
-- Set the model and effort with `agent model` and `agent effort`.
-- Repeat each case. Compare quality first, then tokens. A cheaper run that misses
-  notes is not a saving.
-- Report cached and uncached input separately. DocXiom does not calculate prices.
+After an agent attempt, inspect the JSON files in `.docxiom/metrics/` from
+the directory where you ran DocXiom.
 
 ```bash
-jq '{succeeded, configured_model, selected_notes, usage, total_ms}' .docxiom/metrics/*.json
+jq '{task, succeeded, configured_model, selected_notes, usage, agent_ms, total_ms}' .docxiom/metrics/*.json
 ```
 
-## Storage and privacy
+[Agent sessions](../src/workflow/session.rs) record failures and rejected
+proposals too. Local scans and cycles that skip the agent create no record.
+If saving fails, DocXiom warns once and keeps the result.
 
-Records omit prompts, note contents, source excerpts, responses, stderr, paths and
-source names. Files are readable only by their owner on Unix and appear complete or
-not at all, although a power failure can still lose one. If saving fails, DocXiom
-warns once and keeps the result.
+## Interpret a record
 
-Records accumulate until you remove them. Do not commit them.
+| Question | Fields and interpretation |
+| --- | --- |
+| What ran? | `task` is `review` or `edit`. `knowledge_commit` and `sources` identify the notes revision and each source range in configuration order. |
+| Did it work? | `succeeded` means the session accepted the response and cleaned up. Git publication and progress saving happen later. |
+| Where did time go? | `total_ms` covers analysis through cleanup. `agent_ms` covers the successful subprocess exchange. Neither includes Git publication. |
+| What reached the adapter? | `prompt_bytes` measures stdin. It includes `evidence_bytes` and, for edits, `note_bytes`. Reviews supply separate note files. Bytes and tokens measure different things. |
+| How many notes? | `candidate_matches` counts matches across sources before trimming. `selected_notes` counts distinct notes supplied. |
+| Which model answered? | `configured_model` and `configured_effort` record requests. Only `activity.model` records a provider-reported identity. |
+| How many requests? | The [Codex adapter](../scripts/codex.sh) counts tool executions and completed turns. Internal `activity.model_calls` remains unknown. |
+
+Unknown values are `null`. When reported, `usage.cached_input_tokens` is part
+of `usage.input_tokens`. Subtract it to get uncached input. Report
+`usage.output_tokens` separately. DocXiom does not calculate prices.
+
+## Compare runs
+
+Repeat the [same sandbox case](../sandbox/README.md#evaluate-a-real-agent)
+with fixed commits, policy, adapter and timeout. Record the policy and adapter
+versions separately. Compare correctness before latency or token counts.
+
+The [evaluation code](../src/metrics.rs) leaves quality fields empty until
+assessed against reference cases. Precision measures the share of selected
+items that were relevant. Recall measures the share of relevant items found.
+An empty denominator gives no score.
+
+## Privacy
+
+[Records](../src/metrics.rs) omit paths, repository names, prompts, note text,
+responses and stderr. They retain commit IDs. Files are owner-only on Unix
+and accumulate until removed. Keep them out of version control. The separate
+[sandbox evaluation](../tests/evaluation.rs) saves note contents for inspection.
