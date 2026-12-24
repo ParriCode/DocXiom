@@ -1,0 +1,7 @@
+diff --git a/legacy.toml b/legacy.toml
+deleted file mode 100644
+--- a/legacy.toml
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[legacy]
+-endpoint = "/legacy/fax"

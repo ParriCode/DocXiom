@@ -5,11 +5,14 @@ set -euo pipefail
 
 sandbox=$(cd "$(dirname "${BASH_SOURCE[0]}")/../sandbox" && pwd)
 scenario=${1:-}
-patch="$sandbox/scenarios/$scenario/change.patch"
+case "$scenario" in
+    create-note|delete-note) patch="$sandbox/lifecycle/$scenario/change.patch" ;;
+    *) patch="$sandbox/scenarios/$scenario/change.patch" ;;
+esac
 if [[ -z $scenario || ! -f $patch ]]; then
     echo 'Usage: scripts/sandbox.sh SCENARIO [DESTINATION]' >&2
     echo 'Available scenarios:' >&2
-    ls "$sandbox/scenarios" >&2
+    ls "$sandbox/scenarios" "$sandbox/lifecycle" >&2
     exit 2
 fi
 destination=${2:-"$sandbox/../target/sandbox/$scenario"}
@@ -30,6 +33,9 @@ export GIT_AUTHOR_DATE='2026-01-01T00:00:00Z' GIT_COMMITTER_DATE='2026-01-01T00:
 mkdir -p "$destination/.docxiom"
 destination=$(cd "$destination" && pwd)
 cp -R "$sandbox/docs" "$sandbox/source" "$destination/"
+if [[ $scenario == delete-note ]]; then
+    cp -R "$sandbox/lifecycle/delete-note/"{source,docs} "$destination/"
+fi
 mv "$destination/source/dot-gitignore" "$destination/source/.gitignore"
 
 commit() {
