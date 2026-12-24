@@ -47,35 +47,10 @@ to change the repository path would send them in the wrong direction.
   stderr, debug dumps and full cause chains (`{error:#}`). TOML and VaultDB
   sources may quote secrets. Bound and escape any external text you display.
 
-## Error handling states
+## Error flow
 
-This diagram shows the workflow for a failed operation. A successful
-recovery resumes the command. Only unresolved failures reach the CLI reporter.
-
-```mermaid
-stateDiagram-v2
-    [*] --> PreserveCause
-    PreserveCause --> Recover: Known condition with a safe recovery
-    Recover --> ResumeCommand: Recovered
-    ResumeCommand --> [*]
-    Recover --> CheckState: Recovery failed
-    PreserveCause --> CheckState: No safe recovery
-    CheckState --> PreserveBoth: Cleanup or verification also failed
-    PreserveBoth --> Error
-    CheckState --> Error: No secondary failure
-    Error: ERROR — Name the failed action
-    Error --> Reason
-    Reason: Reason — Explain the cause and any partial changes
-    Reason --> Solution
-    Solution: Solution — Give a safe next step
-    Solution --> Report: Normal mode
-    Solution --> TechnicalDetails: Verbose mode
-    TechnicalDetails --> Report: Append verified and sanitized details
-    Report: Emit one diagnostic to stderr
-    Report --> [*]: Exit 1 or 2 for an unknown command
-```
-
-The application-level flow is:
+Recover only from a known condition with a safe recovery. Otherwise check what
+changed, keep any secondary failure and report once.
 
 ```mermaid
 flowchart TD
@@ -126,8 +101,9 @@ flowchart TD
 ErrXiom generates catalog aliases for unit variants such as
 `CliError::CLI_001`. Transparent variants can override individual messages on
 one forwarded field. Use `ErrorContext` when advice depends on several facts,
-such as the operation and OS error kind. A code lookup borrows a static
-`ErrorCode`. Use `detail_text()` to borrow a report's technical details.
+such as the operation and OS error kind. It builds the complete report on
+demand, so read errors through `diagnose()`, not through `code()` or `reason()`.
+Use `detail_text()` to borrow a report's technical details.
 
 **Keep the captured source private.** The result adapter stores the type and
 `Display` text of the original error. The text may contain paths or user input.
@@ -135,21 +111,23 @@ Apply `.verbose(verbose).source_visible(false)` in that order. Only reviewed
 details may reach stderr. Never log the report with `Debug`. For a diagnosis
 without a source snapshot, call `error.diagnose()` on the borrowed error.
 
-A technical stage label from `with_context` stays private. A scan scope can
+Do not wrap an error only to add an internal label, since nobody sees it. Use
+`?`, or a domain variant when the user needs different advice. A scan scope can
 add a validated source name. `with_secondary` keeps the primary code and
 adds recovery advice. Use `cleanup()` to inspect the secondary error.
 
 | Category | Examples |
 | --- | --- |
-| IO | `IO-001` directory lookup, `IO-002` Git launch, `IO-003` settings read, `IO-011` state read |
+| IO | `IO-001` directory lookup, `IO-002` Git launch, `IO-003` settings read, `IO-011` state read, `IO-014` integration files |
 | CFG | `CFG-001` invalid TOML, `CFG-005` duplicate repository |
 | STATE | `STATE-001` invalid TOML, `STATE-004` saved commit outside the branch history |
-| GIT | `GIT-001` Git ran and reported failure. Match `GitDetail` for recovery. |
+| GIT | `GIT-001` Git ran and reported failure. Match `GitDetail` for recovery. `GIT-008` worktree created but not registered |
 | DOC | `DOC-001` invalid YAML frontmatter |
 | SCAN | `SCAN-002` missing knowledge base |
 | AGENT | `AGENT-002` timeout |
 | EDIT | `EDIT-002` missing decision, `EDIT-006` broken link. Any failure discards the proposal |
-| CLI | `CLI-001` invalid arguments, `CLI-002` output failure |
+| INT | `INT-002` conflicting notes, `INT-007` published without saving progress. See the [recovery table](git-integration.md#integration-flow) |
+| CLI | `CLI-001` invalid arguments, `CLI-002` output failure, `CLI-007` Ctrl+C handler unavailable |
 
 ### Example
 

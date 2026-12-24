@@ -1,77 +1,75 @@
 # Git integration and loop prevention
 
-This planned workflow covers the knowledge repository during
-[DocXiom integration](architecture.md#planned-scan).
+How `integrate` uses the knowledge repository, why it stops and how to recover.
 
 ## Two worktrees, one history
 
 Users commit on any branch in their own worktree. DocXiom reads committed
-snapshots and leaves local edits untouched. The agent uses a separate worktree.
+snapshots and leaves local edits untouched. The agent returns [JSON proposals](architecture.md#documentation-edits).
+DocXiom checks them in memory and commits accepted edits in its own worktree.
 
-- `master` holds stable documentation. Direct user commits here also qualify for inspection.
-- `docs-update` holds agent edits. Corrections to `master` can use an agent-owned `fix/*` branch.
-- `integrate` holds validated results that users can merge into their branches.
+- The user's current branch provides the notes.
+- `docs-update` holds DocXiom commits. It is checked out in `.docxiom/worktree`.
+- `integrate` holds checked results that users can merge into their branches.
 
-Exclude `integrate` and agent-owned branches from scan inputs. The policy
-for selecting user branches for automatic integration is still open.
+The first `integrate` creates both branches and the worktree. Keep `integrate`
+closed in every working tree, because DocXiom has to move it.
 
-## Planned integration flow
+## Integration flow
 
-The `integrate` CLI preview traces one example cycle. The [write API](../src/git/write.rs)
-is available separately for callers that manage an isolated agent worktree.
+[workflow::integrate](../src/workflow/integrate.rs) runs these steps.
 
 ```mermaid
 flowchart TD
-    A[integrate] --> B[Validate configuration]
-    B --> C{Branches exist?}
-    C -->|No| D[create_branch]
-    C -->|Yes| E{Worktree exists?}
-    D --> E
-    E -->|No| F[create_worktree]
-    E -->|Yes| G[repository_status]
-    F --> G
-    G --> H{Clean?}
-    H -->|No| I[Stop and warn]
-    H -->|Yes| J[scan]
-    J --> K{Discrepancies?}
-    K -->|No| V
-    L[Complete]
-    K -->|Yes| M[Agent updates documentation]
-    M --> N[commit_changes]
-    N --> O[scan candidate]
-    O --> P{Resolved?}
-    P -->|No| Q[Needs review]
-    P -->|Yes| R[recheck_revisions]
-    R --> S{Still valid?}
-    S -->|No| Q
-    S -->|Yes| T[merge_into_integrate]
-    T --> U{Successful?}
-    U -->|Yes| V[Advance saved progress]
-    V --> L
-    U -->|No| Q
+    A[integrate] --> B{Settings and source branches valid?}
+    B -->|No| X[Stop]
+    B -->|Yes| L[Take the lock]
+    L --> D[Create missing branches and worktree]
+    D --> H{Worktree clean?}
+    H -->|No| X
+    H -->|Yes| J[Merge integrate and the user's commit]
+    J -->|Conflict| X
+    J --> Q{Source files changed?}
+    Q -->|No| R
+    Q -->|Yes| K[Request and validate JSON edits]
+    K -->|Rejected| X
+    K --> R{Source history still valid?}
+    R -->|Rewritten| X
+    R -->|Yes| N[Commit edits in docs-update if needed]
+    N --> T[Fast-forward integrate]
+    T -->|Branch moved| X
+    T --> V[Advance saved progress]
 ```
+
+A source may receive new commits meanwhile. They wait for the next run, because
+progress advances only to the analyzed commit.
+
+| Code | Situation | Recovery |
+| --- | --- | --- |
+| `INT-001` | Uncommitted edits in the DocXiom worktree | Inspect `.docxiom/worktree`, then commit or discard them |
+| `INT-002` | User notes conflict with pending proposals | Merge `integrate` into the user branch and resolve the conflict |
+| `INT-003` | A source is not on a branch | Switch it to a branch |
+| `INT-004` | `integrate` is checked out | Switch that working tree to another branch |
+| `INT-005` | `integrate` moved during the run | Run again. The edits remain in `docs-update` |
+| `INT-006` | The worktree belongs to another knowledge base | Remove it with `git worktree remove` from its repository |
+| `INT-007` | Notes published but progress not saved | Check the state file and run again |
+| `INT-008` | Another integration is running | Wait for it to finish |
+
+If `.docxiom/worktree` was deleted by hand, run `git worktree prune` in the
+knowledge repository before trying again. The branches keep the work.
 
 ## Failure handling before integration
 
-The [configuration loader](../src/config.rs), [scan](../src/analysis.rs) and
-[Git helpers](../src/git/mod.rs) already enforce these checks. Apply the
-[error handling guide](error-handling.md) when wiring them into `integrate`.
-
 ### Validate the complete configuration first
 
-Check every `[[repositories]]` entry before moving the knowledge repository
-out of the source list. Otherwise a second marked entry can disappear on
-the next save. Reject multiple `knowledge_base = true` entries, repeated
-paths, blank names and empty paths. Loading compares paths as Rust paths
-without visiting the filesystem. Symlinks and relative aliases may still
-refer to the same checkout.
+The [loader](../src/config.rs) checks every `[[repositories]]` entry before it
+separates the knowledge repository. Otherwise a second marked entry could disappear
+on the next save. It rejects repeated paths, blank names, empty paths and more than
+one `knowledge_base = true`, without changing the file. To recover from two marked
+entries, keep both and leave the marker only on the intended one.
 
-An empty configuration is valid during setup. A scan needs one knowledge
-repository and at least one source. If two repositories are marked, edit
-`.docxiom/config.toml` and keep the marker on the intended base only.
-Keep both entries. Verify the roles with `list` before retrying. The
-[configuration tests](../tests/config.rs) check that `add`, `set`, `list`
-and `scan` reject ambiguous input without changing the file.
+Paths are compared as written, so symlinks and relative aliases can still refer to
+the same checkout.
 
 ### Inspect the remaining state before retrying
 
@@ -101,56 +99,29 @@ scan must never authorize publication or advance a source revision.
   The caller must coordinate concurrent checkouts and source changes.
 - On divergence, Git's `merge-tree --write-tree` checks conflicts without
   changing either checkout. A clean divergent merge still requires a new
-  candidate containing both histories and another scan (`NeedsValidation`).
+  candidate containing both histories (`NeedsValidation`).
   Only `Merged` and `AlreadyIntegrated` count as success.
-
-## Integration states
-
-```mermaid
-stateDiagram-v2
-    [*] --> CheckingWorktree
-    CheckingWorktree --> NeedsReview: Pending agent edits
-    CheckingWorktree --> Scanning: Clean agent worktree
-    Scanning --> Completed: No discrepancies
-    Scanning --> PreparingUpdate: Discrepancies found
-    PreparingUpdate --> NeedsReview: Conflict or agent failure
-    PreparingUpdate --> Rescanning: Candidate ready
-    Rescanning --> NeedsReview: Discrepancies remain
-    Rescanning --> Integrating: Resolved and revisions unchanged
-    Rescanning --> NeedsReview: Revisions changed
-    Integrating --> Completed: integrate and progress advanced
-    NeedsReview --> [*]
-    Completed --> [*]
-```
-
-Both scans use the same discrepancy logic. Git differences can remain after a fix.
-Stop on any failed stage. Only `PreparingUpdate` may invoke the agent. Pausing for review leaves
-`integrate` unchanged. Report Git errors instead of treating them as empty results.
 
 ## Why a scan skips integrated work
 
-The [Git library](../src/git/mod.rs) provides these queries independently of the
-CLI preview. Use `pending_commits(path, integrated, source)` for ancestry,
+The [Git library](../src/git/mod.rs) provides these queries independently of
+`integrate`. Use `pending_commits(path, integrated, source)` for ancestry,
 `changed_files` and `committed_diff` for tree comparisons between pinned IDs,
 and `recheck_revisions` to compare live refs with those IDs before integration.
 A matching check does not lock the refs.
 
-For each eligible branch, list commits missing from `integrate`. For example,
-to inspect `master`, run `git log --oneline integrate..master`.
+To list user commits missing from `integrate`, run
+`git log --oneline integrate..HEAD` in the knowledge repository.
 
-| Step | master | docs-update | integrate | Pending |
+| Step | User branch | docs-update | integrate | Pending |
 | --- | --- | --- | --- | --- |
 | User commits B | A → B | A | A | B |
-| Agent adds correction C | A → B | A → B → C | A | B |
-| Validation succeeds | A → B | A → B → C | A → B → C | None |
+| DocXiom merges B and adds correction C | A → B | A → B → C | A | B |
+| Publication succeeds | A → B | A → B → C | A → B → C | None |
 
-Git now finds B in `integrate` even before the user picks up C. Preserve
-commit IDs with merges or fast-forwards and deduplicate IDs across branches.
-
-A user merge with `--no-ff` can create a new commit with identical content.
-If `git diff --quiet integrate master --` returns 0, skip that merge as an input. On exit
-code 1, check for incoming edits, including conflict resolutions. Differences
-may come entirely from `integrate`. Other exit codes indicate errors.
+Git now finds B in `integrate` even before the user picks up C. Merges and
+fast-forwards preserve commit IDs, so later runs skip integrated work.
+Documentation commits never start the agent. Only source commits do.
 
 Code repositories have independent histories. Track the last processed commit
 per source branch in the [state file](architecture.md#saved-progress). Only a

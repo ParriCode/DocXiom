@@ -77,7 +77,8 @@ It contains no logic.
 - **Analyze** uses the complete changes in memory. It cannot fail and does not
   shorten anything.
 - **Synthesize** receives finished evidence. It applies the display limits and
-  counts what it leaves out. Edits request `Detail::Complete`, which keeps every line. Only TOON encoding can fail.
+  counts what it leaves out. Edits request `Detail::Complete`, which keeps every
+  line. Only TOON encoding can fail.
 
 To add a step, create a module, call it from `analyze` in `analysis.rs` and
 update the diagram and table above. Run the [selection tests](../tests/selection.rs)
@@ -89,26 +90,35 @@ The CLI reads existing configuration without creating it. Git supplies the
 vault HEAD's regular Markdown blobs. VaultDB parses their frontmatter and
 builds the wikilink graph. Each source uses a pinned base and tip.
 `base_origin` records whether the base came from `since`, `last_processed`
-or `first_parent`. Zero-context
-patches provide added and removed lines. File indexes start at 1 in `files`.
-Removed line numbers refer to the base, added numbers to the tip.
+or `first_parent`. Zero-context patches provide added and removed lines.
+File indexes start at 1 in `files`. Removed line numbers refer to the base, added
+numbers to the tip.
 
 ## Ranking rules
 
-Cross removed and added lines before searching. Identical lines that only moved
-cancel out. A term removed and not added back is a replaced value, such as an old
-port, and is what an outdated note may still say. Numbers count only as replaced
-values. Terms have no minimum length.
+Removed and added lines are crossed before searching. Lines that only moved cancel
+out. A term removed and not added back is a **replaced value**, such as an old port.
+An outdated note may still contain it.
 
-Rank notes by distinct case-insensitive matches in the filename stem, YAML
-and body. Each path substring scores 8, basename 5, replaced value 5 and any other
-whole term 3. Count each key once. When no note contains a replaced value, add 5
-to the notes that cite its original file, once per file. Each linked direct match
-adds 1, capped at 2. Expand one hop in either direction, skip ambiguous titles and
-never expand notes matched only by numbers. Break ties by path.
+Matches in the title, YAML and body ignore case. Each distinct key counts once.
+
+| Match | Points |
+| --- | ---: |
+| Path of a changed file | 8 |
+| Name of a changed file | 5 |
+| Replaced value, including numbers | 5 |
+| Any other changed term, except numbers | 3 |
+| Each linked note that matches directly | 1, up to 2 |
+
+- If no note contains a replaced value, notes that cite its original file gain 5
+  points, once per file.
+- Links expand one hop in either direction. Ambiguous titles and notes matched
+  only by numbers are not expanded.
+- Ties follow path order.
 
 The TOON report keeps the first 40 changed lines (160 characters each) and
 12 highest-ranked notes per source. Omission counts describe discarded rows.
+Edits receive every note and line instead, because progress advances past them.
 Each note shows up to six `term@line` references (0 means title) and two link
 origins. Scores prioritize review and do not measure correctness.
 

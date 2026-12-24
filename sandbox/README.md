@@ -26,16 +26,24 @@ cargo test --test selection -- --nocapture
 The table shows recall, precision, the position of the first relevant note and
 the selection for every scenario. No agent, network or token is used.
 
+## Create and delete notes
+
+Run `scripts/sandbox.sh create-note` for a new webhook with no matching notes,
+or `scripts/sandbox.sh delete-note` for a removed fax endpoint with incoming
+links. Use a fresh destination for each run. These two scenarios live in
+`lifecycle/` separately from the eight ranking baselines. Run
+`cargo test --test integrate` to check creation, link repair, mandatory review
+of deletions and publication with simulated agents.
+
 ## Measure edits
 
 ```bash
 cargo test --test editing
 ```
 
-Each test generates new repositories and lets a simulated agent edit temporary
-copies of the selected notes through `workflow::propose_edits`. The vault itself
-never changes. The tests check a correct agent, one that does nothing, one that
-touches everything and several that damage files or omit decisions. No model or token is used, and the reported usage is invented.
+The tests use disposable repositories, simulated agents and fictional token
+counts. `workflow::propose_edits` validates proposals in memory and leaves
+the notes repository unchanged.
 
 An edit counts as
 
@@ -45,7 +53,61 @@ An edit counts as
 
 Recall and precision over these counts describe the edits. They check values,
 not writing quality or other changes inside a corrected note, so read the diff
-as well. Running a real agent against these cases is still pending.
+as well.
+
+## Evaluate a real agent
+
+This sends the fictional notes to the configured provider and **spends tokens**.
+Start with one scenario, then run all eight.
+
+```bash
+DOCXIOM_SCENARIO=service-port cargo test --test evaluation -- --ignored --nocapture
+cargo test --test evaluation -- --ignored --nocapture
+```
+
+It uses `scripts/codex.sh` and the bundled edit policy, not the agent settings in your
+own `.docxiom/config.toml`. These variables change it:
+
+| Variable | Value |
+| --- | --- |
+| `DOCXIOM_SCENARIO` | Run only this scenario |
+| `DOCXIOM_MODEL`, `DOCXIOM_EFFORT` | Model and reasoning effort, for example `gpt-6.1-terra` and `low` |
+| `DOCXIOM_AGENT` | Absolute path of another adapter |
+
+Each run creates a directory in `target/evaluation/` with
+
+- `results.md`, the requested model and effort, and a table with recall, precision, tokens and time per scenario.
+- `<scenario>/before` and `<scenario>/after`, to compare with `diff -ru`.
+- `<scenario>/decisions.md`, with the agent's reason for every note.
+
+A rejected proposal corrects nothing and shows its error code. An agent failure
+skips the remaining scenarios. Model output varies, so repeat the evaluation
+before drawing conclusions.
+
+The free test prints the same report with a simulated agent:
+`cargo test --test evaluation -- --nocapture`.
+
+### Results on 2026-12-24
+
+One run per model over the eight scenarios, with Codex CLI 0.179.0. Neither run set
+the effort. The first did not select a model either, so Codex applied a default that
+was not recorded.
+
+| Model | Corrected | Unexpected | Input | Uncached input | Output | Seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Codex default | 13/17 | 0 | 464917 | 46528 | 6172 | 198 |
+| `gpt-6.1-terra` | 13/17 | 0 | 567724 | 48297 | 7681 | 195 |
+
+- **Quality.** Both runs left the same four notes incomplete or unchanged, because the
+  change did not prove the new value: `Despliegue.md` and `Monitorización.md` in
+  `service-port`, `Integración con el calendario.md` and `Monitorización.md` in
+  `endpoint-rename`. Counts include correct edits worded differently from the case,
+  now accepted through `equivalent`.
+- **Cost.** About $0.79 and $0.11, if the default was GPT-6.3 Astra. This uses prices
+  per million tokens noted that day for new input, cached input and output: $8, $0.40
+  and $40 for Astra, and $1, $0.05 and $5 for Terra.
+- **Limits.** One run cannot separate a model difference from chance. There is no
+  comparison yet with an agent that reads the vault directly.
 
 ## Explore a scenario by hand
 
@@ -62,7 +124,8 @@ reuse an existing directory. Remove the directory yourself to start again.
 
 `[relevant]` lists every note whose text becomes wrong or incomplete after the
 change. For each one, `before` is a short outdated text that exists in the note and
-`after` is the correct one. Leave the table empty when readers need no update. Decide it by reading the notes, never from the scan output. Dated
+`after` is the correct one. List other correct wordings in `equivalent`, only after
+reading the edit. Leave the table empty when readers need no update. Decide it by reading the notes, never from the scan output. Dated
 meeting minutes are history and stay out. Every other selected note counts as
 a false positive, even when it offers useful context.
 
@@ -120,7 +183,6 @@ Observed causes to address in the ranking:
 
 ## Not covered yet
 
-- Agent review quality. It needs structured findings and repeated paid runs.
+- Quality of `scan --agent` reviews, and repeated runs of the edit evaluation.
+- Token savings compared with an agent that reads the vault directly.
 - Several sources, large vaults and execution time.
-- `integrate` states such as diverged, conflicting or already integrated
-  branches. Add them to the generator when that workflow exists.

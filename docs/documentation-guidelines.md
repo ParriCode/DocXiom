@@ -1,6 +1,6 @@
 # Rust Documentation Best Practices
 
-A guide for DocXiom documentation, this guide is for AI agents and people . Its goal is to help people and AI agents who use or maintain the code understand its contracts, limitations, and design decisions without having to reconstruct them from the implementation.
+Rules for people and AI agents who document DocXiom. Readers should understand its contracts, limits and design decisions without reconstructing them from the code.
 
 ## 1. Where documentation belongs
 
